@@ -6,6 +6,7 @@ r"""gcu_mqtt_command stop_keys 与 kill_by_name 128 的代码层单测（假 bro
 3) kill_by_name 对不存在进程名 → taskkill rc=128，按已结束算成功（F4）
 
 用法：python tools/mqtt_stopkeys_test.py；全过退出码 0。
+入口装测试护栏（tools/testguard.py）：没替掉的真实动作一调就炸，落盘位置全在临时目录。
 """
 
 import json
@@ -18,6 +19,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import dgpu_detective as eng  # noqa: E402
+import testguard  # noqa: E402
 
 
 def _read_packet(conn):
@@ -110,11 +112,23 @@ def main() -> int:
           f"耗时 {dt2:.2f}s（listen 4s），broker {state2['error']}")
 
     # 3) kill_by_name 对不存在的进程名 → rc=128 按成功
-    ok3, msg3 = eng.kill_by_name("definitely_not_running_xyz.exe")
+    #    kill_by_name 本体跑真实代码（测的就是它对 128 的处理），它内部的 _run_console 换成替身
+    #    回 128——原先是真的跑 taskkill 去杀一个不存在的名字，靠「碰巧无害」过；现在不碰
+    real_console = eng._run_console
+    eng._run_console = lambda cmd, timeout=60.0: (128, '错误: 没有找到进程 "definitely_not_running_xyz.exe"。')
+    try:
+        with testguard.allow("kill_by_name"):
+            ok3, msg3 = eng.kill_by_name("definitely_not_running_xyz.exe")
+    finally:
+        eng._run_console = real_console
     check("taskkill 128 按已结束", ok3 and msg3 == "", f"ok={ok3} msg={msg3!r}")
 
     return 0 if all(results) else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    testguard.install()       # 没替掉的真实动作一调就炸；落盘位置全在临时目录
+    try:
+        sys.exit(main())
+    finally:
+        testguard.uninstall()

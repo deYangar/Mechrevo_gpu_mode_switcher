@@ -10,8 +10,20 @@
   logs/hybrid_*.txt、logs/direct_*.txt 留档，超龄自动清理），
   ask() 的 input() 弹问答框应答（重启三选默认安全侧），
   编排代码零改动——CLI 双向真测过的路径就是 GUI 跑的路径
+- 核显省电走哪条路由引擎定（eco_route），界面不另写流程：默认控制中心；控制中心
+  不可用（没装 / 后台没在跑）、或日志面板上方勾了「不经控制中心（固件直调）」
+  （存 settings.json，与命令行同一个文件）→ 混合态改走固件直道（等同 --fw remove）。
+  控制中心不可用时凭证行标出来；核显省电按钮保持可点，直连切换只有控制中心一条路
 - 驱动层持有者（NVAPI/NVML 口径，补 WDDM 盲区）合并进主表格：后台线程自动扫，
   WDDM 已有的行补「NV 模块」列，WDDM 抓不到的（HWiNFO 等无图形上下文者）追加行
+- 底部凭证行末尾的「持久:X」是固件认的显示模式（UEFI 变量，重启后按它走），
+  启动与每次切换结束后各读一次（要管理员，读不到如实显示）；「救回独显」按钮走
+  引擎的设备层恢复（扫描 → 启用 → 启动驱动服务 → 校验，不发切换命令、不动固件），
+  有固件通道事务标记时改走按标记还原（含固件那一步，确认框如实说明）
+- 混合模式不完整时（上次切省电只做了一半：省电账本记着开启、或有 NVIDIA 容器服务停着）
+  徽章换成警示色写「混合模式（不完整）」、凭证行末尾点出缘由；这时点「混合模式」不再
+  落「已是混合模式」，进编排把那半截撤掉。容器服务状态随控制中心探测一起查（启动与
+  每次切换结束后各一次，不在每秒采样里起子进程）
 - 打包：dgpu_detective.spec（onefile + windowed + uac_admin），build_exe.ps1 一键构建
 """
 
@@ -82,27 +94,21 @@ LOG_RETENTION_LABEL = {k: l for k, l, _d in LOG_RETENTION}
 
 
 def _settings_path() -> str:
-    return os.path.join(eng.app_base_dir(), "settings.json")
+    return eng.settings_path()
 
 
 def _load_log_retention() -> str:
     """读 settings.json 的日志保留档位；缺失/损坏/非法值回落默认档。"""
-    try:
-        with open(_settings_path(), encoding="utf-8") as f:
-            v = json.load(f).get("log_retention")
-        if v in LOG_RETENTION_DAYS:
-            return v
-    except (OSError, ValueError, AttributeError):
-        pass
+    v = eng.load_settings().get("log_retention")
+    if v in LOG_RETENTION_DAYS:
+        return v
     return LOG_RETENTION_DEFAULT
 
 
 def _save_log_retention(key: str):
-    """原子写（tmp + 替换）防半截文件；IO 异常交调用方如实展示。"""
-    tmp = _settings_path() + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"log_retention": key}, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, _settings_path())
+    """改档位这一个键，settings.json 里别的键（如固件直调开关）原样保留；
+    IO 异常交调用方如实展示。"""
+    eng.save_setting("log_retention", key)
 
 
 def co_init() -> None:
@@ -117,7 +123,8 @@ def co_init() -> None:
 def taskkill_pid(pid: int) -> tuple[bool, str]:
     """taskkill /F /T /PID：结束单个进程及其子进程树；错误原文返回，不吞。
     返回码 128 = 进程已不在（常见于刚按名批量杀过、树已退出），按已结束算成功。"""
-    r = subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
+    r = subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True,
+                       creationflags=subprocess.CREATE_NO_WINDOW)  # 无控制台的 exe 里不闪黑框
     if r.returncode == 128:
         return True, ""
     msg = (r.stderr or r.stdout or b"").decode("gbk", "replace").strip().replace("\n", " | ")
@@ -167,6 +174,7 @@ MODE_COLORS = {  # 徽章配色：fg 文字, bg 底
     "dgpu_direct": ("#d2a8ff", "#31215c"),
     "direct_pending": ("#e3b341", "#3d2e12"),
     "unknown": ("#f85149", "#45191c"),
+    "hybrid_broken": (YELLOW, "#3d2e12"),  # 混合模式不完整（省电只做了一半）：警示色
 }
 
 SWITCH_COLORS = {  # 切换按钮当前态实色：与徽章的模式-颜色心智映射呼应
@@ -246,8 +254,12 @@ class _LogSink:
         if self.file:
             self.file.write(s)
         self.log_q.put(s)
-        if "\n" in s:
-            self.pending = s.rsplit("\n", 1)[-1]
+        if s.endswith("\n"):
+            self.pending = ""   # 收了行：之前的不完整尾巴（或已应答的提问）到此为止
+        elif "\n" in s:
+            # 一次写入里带换行又不收行 = 提问提示（input() 整段一次写入，实测）：
+            # 整段都算。只取最后一行的话，多行说明全丢、问答框只剩按钮
+            self.pending = s
         else:
             self.pending += s
         return len(s)
@@ -258,6 +270,21 @@ class _LogSink:
 
     def isatty(self) -> bool:
         return False
+
+
+def parse_ask_prompt(prompt: str) -> tuple[str, list[tuple[str, str]], str]:
+    """把引擎 ask() 的提示拆成（引导文本, [(编号, 描述)], 取消项的说明）。
+
+    编号问答按钮化：解析「[N] 描述」逐项一钮；引导文本 = 第一个选项标记之前的
+    部分（可以为空；提示是多行说明时整段都是它）。解析不出编号时第二项为空，
+    调用方退回输入框。独立成函数是为了单测能直接验：引擎新加的确认提示到了
+    界面会渲染成什么。
+    """
+    opts = re.findall(r"\[(\d+)\]\s*([^\[\]]+)", prompt)
+    intro = re.split(r"\[\d+\]|\[回车[^\]]*\]", prompt, maxsplit=1)[0].strip()
+    m_cancel = re.search(r"\[回车[^\]]*\]\s*([^\[\]]+)", prompt)
+    return intro, [(num, desc.strip()) for num, desc in opts], \
+        (m_cancel.group(1).strip() if m_cancel else "取消")
 
 
 class App:
@@ -293,8 +320,11 @@ class App:
         self.last_st = None
         self._sink = None           # 当前切换 worker 的日志 sink（问答框读 pending）
         self.gcu_info = None        # 启动后台探测的 GcuInfo（能力角标 + 按钮启用）
+        self._gcu_down = ""         # 控制中心不可用的原因（空串 = 可用；探测线程算好传回）
         self._gcu_direct_cache = ""  # 最近一次 GCU 意图回报（凭证 B 缓存，注入每轮快照）
         self._gcu_igpu_cache = ""
+        self._nv_svc_cache = None  # NVIDIA 容器服务状态码缓存（探测线程查；None = 还没查到）
+        self.nvram = None          # 持久设置（UEFI 变量，要管理员）：启动与切换结束后各读一次
 
         self.ask_bridge = _AskBridge(self.q)
 
@@ -315,6 +345,7 @@ class App:
         self.nv_scanner = threading.Thread(target=self._nv_loop, daemon=True)
         self.nv_scanner.start()
         threading.Thread(target=self._gcu_probe_once, daemon=True).start()
+        threading.Thread(target=self._nvram_probe_once, daemon=True).start()
         self.root.after(self.POLL_MS, self._poll)
 
     # ------------------------------------------------------------- UI 构建
@@ -561,6 +592,10 @@ class App:
                            command=self._clear_log).pack(side="left")
         self._ghost_button(topbar, "打开日志目录", width=110,
                            command=self._open_log_dir).pack(side="left", padx=6)
+        # 救回独显：已切回混合但独显没回来（README「注意」段那种情况）时的设备层恢复
+        self.rescue_btn = self._ghost_button(topbar, "救回独显", width=88,
+                                             command=self.run_rescue)
+        self.rescue_btn.pack(side="left")
         ctk.CTkLabel(topbar, text="切换输出留档 logs/",
                      text_color=MUTED, font=(FONT_FAMILY, 12)).pack(
             side="left", padx=6)
@@ -572,6 +607,14 @@ class App:
             command=self._on_log_retention)
         self.retention_menu.set(LOG_RETENTION_LABEL[self.log_retention])
         self.retention_menu.pack(side="left")
+        # 固件直调开关：勾上后混合模式下的「核显省电」不经过控制中心，直接调固件让
+        # 独显下线。引擎每次切省电时现读 settings.json（命令行同一个文件）；没勾时
+        # 控制中心不可用（没装 / 后台没在跑）引擎也会自动改走这条路
+        self.firmware_var = tk.BooleanVar(value=eng.firmware_first_enabled())
+        self.firmware_chk = ctk.CTkCheckBox(
+            topbar, text="不经控制中心（固件直调）", variable=self.firmware_var,
+            font=(FONT_FAMILY, 12), command=self._on_firmware_first)
+        self.firmware_chk.pack(side="left", padx=(12, 0))
 
         body = ctk.CTkFrame(holder, fg_color=BG)
         body.pack(side="top", fill="both", expand=True, padx=4, pady=4)
@@ -688,11 +731,20 @@ class App:
                         self._apply_nvtab(rest[0])
                     elif kind == "gcuinfo":
                         self.gcu_info = rest[0]
+                        self._gcu_down = rest[1]
                         self._update_switch_buttons()
                     elif kind == "gcu_intent":
                         self._gcu_direct_cache, self._gcu_igpu_cache = rest[0], rest[1]
                         if self.last_st is not None:
                             self._apply_status(self.last_st)  # 意图到了，重判四态
+                    elif kind == "nv_services":
+                        self._nv_svc_cache = rest[0]
+                        if self.last_st is not None:
+                            self._apply_status(self.last_st)  # 服务状态到了，重判混合完不完整
+                    elif kind == "nvram":
+                        self.nvram = rest[0]
+                        if self.last_st is not None:
+                            self._apply_status(self.last_st)  # 持久设置到了，补徽章
             except queue.Empty:
                 pass
             self._drain_log()
@@ -701,14 +753,40 @@ class App:
         self.root.after(self.POLL_MS, self._poll)
 
     def _gcu_probe_once(self):
-        """启动后台探测一次 GcuInfo（能力角标 + 按钮启用依据）。"""
+        """后台探测一次 GcuInfo（能力角标 + 按钮启用依据）。
+
+        「控制中心可用不可用」也在这里算：要查服务（sc 子进程），放工作线程，
+        结果随消息传回主线程——主线程只读缓存，不在每秒的轮询里起子进程。
+        """
         co_init()  # 工作线程跑 DXGI 枚举（probe_gcu → enumerate_adapters）需要 COM
+        down = ""
         try:
             info = eng.probe_gcu()
+            down = eng.gcu_unavailable_reason(info)
         except Exception as e:
             self.log_q.put(f"（GCU 探测失败：{e!r}）\n")
             info = None
-        self.q.put(("gcuinfo", info))
+        self.q.put(("gcuinfo", info, down))
+        # 探测时顺手拿到了 GCU 意图回报，一并更新凭证 B 缓存：启动后还没做过切换时，
+        # 「账本记着开启、容器服务却在运行」的半截只靠账本才认得出来
+        if info is not None and (info.direct_status or info.igpu_status):
+            self.q.put(("gcu_intent", info.direct_status, info.igpu_status))
+        # NVIDIA 容器服务状态（「混合模式不完整」认不认得出来靠它）：同样要起 sc 子进程，
+        # 跟着这次探测一起查。查不动传 None——界面按「没查」处理，不乱报
+        try:
+            services = {s: eng._service_state(s) for s in eng.FW_NV_SERVICES}
+        except Exception as e:  # noqa: BLE001 —— 后台线程，异常进日志面板不杀线程
+            self.log_q.put(f"（NVIDIA 服务状态查询失败：{e!r}）\n")
+            services = None
+        self.q.put(("nv_services", services))
+
+    def _post_switch_probe(self):
+        """切换结束后串行拉两样：GCU 意图回报、GcuInfo。MQTT 槽位固定顺序首选
+        同一个 clientId，两个客户端并发会互踢，不能各起一个线程。
+        GcuInfo 重探让「控制中心可用不可用」跟上现状——点了切换才发现控制中心
+        没在跑、去把它打开再点，按钮门和凭证行得跟着变。"""
+        self._refresh_gcu_intent()
+        self._gcu_probe_once()
 
     def _refresh_gcu_intent(self):
         """GETSTATUS 拉一次 GCU 意图回报（凭证 B）更新缓存；切换结束后调用。"""
@@ -718,6 +796,15 @@ class App:
         except Exception:
             return
         self.q.put(("gcu_intent", probe.gcu_direct_status, probe.gcu_igpu_status))
+
+    def _nvram_probe_once(self):
+        """读一次持久设置（UEFI 变量，要管理员）：启动与切换结束后各读一次。"""
+        try:
+            nv = eng.read_nvram_display_mode()
+        except Exception as e:  # noqa: BLE001 —— 后台线程，异常进日志面板不杀线程
+            self.log_q.put(f"（持久设置读取失败：{e!r}）\n")
+            return
+        self.q.put(("nvram", nv))
 
     # ------------------------------------------------------------- 快照渲染
 
@@ -912,10 +999,22 @@ class App:
             st.gcu_direct_status = self._gcu_direct_cache
         if not st.gcu_igpu_status and self._gcu_igpu_cache:
             st.gcu_igpu_status = self._gcu_igpu_cache
+        # 注入持久设置缓存（读 UEFI 变量要走固件、要管理员，不进每秒采样）
+        nv = self.nvram
+        if nv is not None:
+            st.persistent, st.persistent_raw = nv.mode, nv.raw
+            st.persistent_verified, st.persistent_vendor = nv.verified, nv.vendor
+            st.persistent_note = nv.note
+        # 注入 NVIDIA 容器服务状态缓存（探测线程查，同样不进每秒采样）
+        if st.nv_services is None and self._nv_svc_cache is not None:
+            st.nv_services = self._nv_svc_cache
         mode = st.mode
-        fg, bg = MODE_COLORS.get(mode, MODE_COLORS["unknown"])
-        self.mode_badge.configure(text=f" {eng.MODE_LABELS.get(mode, mode)} ",
-                                  text_color=fg, fg_color=bg)
+        # 混合模式不完整（上次切省电只做了一半：账本记着开启 / 容器服务停着）：只看设备
+        # 节点和内屏路由它就是混合模式，英伟达的软件却全用不了——徽章换警示色点出来
+        defects = eng.hybrid_defects(st) if mode == "hybrid" else []
+        fg, bg = MODE_COLORS.get("hybrid_broken" if defects else mode, MODE_COLORS["unknown"])
+        label = "混合模式（不完整）" if defects else eng.MODE_LABELS.get(mode, mode)
+        self.mode_badge.configure(text=f" {label} ", text_color=fg, fg_color=bg)
         panel = {"discrete": "内屏:独显", "integrated": "内屏:核显"}.get(st.panel, "内屏:未知")
         probs = "; ".join(eng.STATE_LABELS.get(p, p).split("（")[0] for _, p in st.problems)
         probs = f"PnP: {probs}" if probs else "PnP: 不可读"
@@ -938,8 +1037,19 @@ class App:
             icap = {True: "✓", False: "✗", None: "?"}.get(i.igpu_only, "?")
             caps = (f"  ｜  Gen{i.generation.removeprefix('gen') or '?'}"
                     f" 直连{dcap} 省电{icap}")
+        # 控制中心不可用才标出来（可用时不多占这一截）：直连切换与 30/40 系的
+        # 运行时省电只有它一条路；核显省电则由引擎改走固件直道
+        if self._gcu_down:
+            caps += "  ｜  控制中心:不可用"
+        # 持久设置：固件认的显示模式（重启后按它走），与实况是两回事
+        persistent = ""
+        if nv is not None:
+            shown = eng.MODE_SHORT.get(nv.mode, nv.mode) if nv.mode else "读不到"
+            persistent = f"  ｜  持久:{shown}"
+        # 不完整的缘由（服务名单太长，这里只留名目；名单看 --status 或切换日志）
+        broken = f"  ｜  不完整：{'；'.join(d.split('（')[0] for d in defects)}" if defects else ""
         self.evidence.configure(text=f"{panel}  ｜  {probs}  ｜  {dxgi}  ｜  {intent}"
-                                  f"{gcu_intent}{caps}")
+                                  f"{gcu_intent}{caps}{persistent}{broken}")
         self._update_switch_buttons()
 
     # ------------------------------------------------------------- 表格交互
@@ -1071,8 +1181,14 @@ class App:
         already = {"dgpu_direct": "direct_on", "igpu_only": "on",
                    "hybrid": "hybrid"}.get(mode)
         if target == already:
-            self.log_q.put(f"[模式] 当前已是{MODE_NAMES[target]}，无需切换。\n")
-            return
+            # 混合模式不完整（上次切省电只做了一半）时不拦：点「混合模式」就是要把那半截
+            # 撤掉，交给 cmd_hybrid；拦下来落一句「已是混合模式」等于没有出口
+            broken = (target == "hybrid" and self.last_st is not None
+                      and bool(eng.hybrid_defects(self.last_st)))
+            if not broken:
+                self.log_q.put(f"[模式] 当前已是{MODE_NAMES[target]}，无需切换。\n")
+                return
+            self.log_q.put("[模式] 混合模式不完整：撤掉上次切省电留下的部分…\n")
         if target == "on" and mode not in ("dgpu_direct", "direct_pending") \
                 and not eng.is_admin():
             messagebox.showwarning(
@@ -1084,6 +1200,43 @@ class App:
         self._paused = True  # PDH 句柄不与切换 worker 并发；nv 扫描同停
         self._update_switch_buttons()
         threading.Thread(target=self._switch_worker, args=(target,), daemon=True).start()
+
+    def run_rescue(self):
+        """「救回独显」：已切回混合但独显没回来时的设备层恢复。
+
+        不发切换命令、不动固件（扫描 → 启用 → 启动驱动服务 → 校验）；独显在线时
+        编排会直接报「无需救回」。与模式按钮共用切换 worker（日志面板 + 留档）。
+        有固件通道的事务标记时（没做完的、或独显由它下线待恢复的）编排改走
+        「按事务标记还原」——那条路会连固件那一步一起做，确认框如实说明。
+        """
+        if self.switch_running:
+            return
+        if not eng.is_admin():
+            messagebox.showwarning(
+                "机革显卡模式切换妙妙小工具",
+                "未以管理员运行：设备层恢复需要管理员。\n"
+                "exe 版自带 UAC 提权；源码运行请用管理员终端启动。")
+            return
+        marker = eng.fw_marker_read()
+        if marker and marker.get("stage") == "removed":
+            body = ("救回独显：独显是由固件通道下线的，会按记录还原——\n"
+                    "固件上线命令 → 启动驱动服务 → 校验。\n\n"
+                    "确定继续？")
+        elif marker:
+            body = ("救回独显：检测到固件通道有没做完的操作，\n"
+                    "会按记录逐项还原（含固件那一步）。\n\n"
+                    "确定继续？")
+        else:
+            body = ("救回独显：只做设备层恢复（扫描 → 启用 → 启动驱动服务 → 校验），\n"
+                    "不发切换命令、不动固件。\n\n"
+                    "用于「已切回混合，但独显在设备管理器里不见或报错」的情况。\n"
+                    "确定继续？")
+        if not messagebox.askyesno("机革显卡模式切换妙妙小工具", body):
+            return
+        self.switch_running = True
+        self._paused = True
+        self._update_switch_buttons()
+        threading.Thread(target=self._switch_worker, args=("rescue",), daemon=True).start()
 
     def _switch_buttons(self) -> tuple:
         return (self.direct_on_btn, self.hybrid_btn, self.eco_on_btn)
@@ -1107,8 +1260,11 @@ class App:
         # eco gate：30/50 系按能力位 False 禁用；Gen40 恒可点（2026-11-20
         # 咩咩拍板）——Gen40 能力判定不可靠（在线无回报 + 注册表位不可信），
         # 按钮锁死零反馈的误伤（三模真机点不动）比点进编排由词表把关
-        #（双模档明确提示改走运行时省电）更糟；30 系 lite 口径不变
-        eco_ok = not (i and i.igpu_only is False and i.generation != "gen40")
+        #（双模档明确提示改走运行时省电）更糟；30 系 lite 口径不变。
+        # 控制中心不可用时也恒可点：引擎会把混合态的省电改走固件直道，而这时的
+        # 能力位来自注册表回落，30 系读到 False 会把唯一走得通的路也禁掉
+        eco_ok = bool(self._gcu_down) or \
+            not (i and i.igpu_only is False and i.generation != "gen40")
         direct_ok = not (i and i.dgpu_direct is False)
         self.direct_on_btn.configure(state="normal" if direct_ok else "disabled")
         # 混合模式恒可点；走哪条路由 cmd_hybrid 现场判，
@@ -1119,7 +1275,8 @@ class App:
     def _switch_worker(self, target: str):
         co_init()
         # 档位快照（切换中途改档不影响本次编排）：off 档不写留档文件
-        prefix = {"on": "eco", "hybrid": "hybrid", "direct_on": "direct"}[target]
+        prefix = {"on": "eco", "hybrid": "hybrid", "direct_on": "direct",
+                  "rescue": "rescue"}[target]
         retention_days = LOG_RETENTION_DAYS[self.log_retention]
         logf = None
         if retention_days is not None:
@@ -1135,7 +1292,9 @@ class App:
             "direct_on": "独显直连切换（探测 → 发令 → GCU 确认 → 重启三选）",
             "hybrid": "回混合模式（按当前态自动路由：省电→MQTT 让独显重新上线 / 直连→MUX 重启三选）",
             "on": "核显省电切换（混合态：清场+官方同款命令 / 直连态：MUX 重启直达；"
-                  "无 MUX 档机型自动改走官方运行时省电）",
+                  "无 MUX 档机型自动改走官方运行时省电；"
+                  "控制中心不可用或勾了固件直调时，混合态改走固件直道）",
+            "rescue": "救回独显（扫描 → 启用 → 启动驱动服务 → 校验；不发切换命令、不动固件）",
         }
         sink.write(f"\n===== {titles.get(target, target)} "
                    f"{time.strftime('%Y-%m-%d %H:%M:%S')} =====\n")
@@ -1151,6 +1310,8 @@ class App:
                         counters.close()
                 elif target == "hybrid":
                     rc = eng.cmd_hybrid()
+                elif target == "rescue":
+                    rc = eng.cmd_gpu_rescue(auto_yes=True)
                 else:
                     rc = eng.cmd_direct_on()
         except Exception:
@@ -1170,8 +1331,11 @@ class App:
         self._nv_req = True
         self._update_switch_buttons()
         self.log_q.put(f"\n（切换编排结束，返回码 {rc}）\n")
-        # 切换后 GCU 意图可能已翻转（直连待重启态判定依据），拉一次凭证 B
-        threading.Thread(target=self._refresh_gcu_intent, daemon=True).start()
+        # 切换后 GCU 意图可能已翻转（直连待重启态判定依据），拉一次凭证 B，
+        # 顺带重探控制中心可用性（串行，见 _post_switch_probe）；
+        # 直连切换会改写持久设置（UEFI 变量），持久设置也重读一次
+        threading.Thread(target=self._post_switch_probe, daemon=True).start()
+        threading.Thread(target=self._nvram_probe_once, daemon=True).start()
 
     def _show_ask(self, bridge: _AskBridge):
         prompt = (self._sink.pending if self._sink else "").strip() or "（控制台提问，详见日志）"
@@ -1199,17 +1363,16 @@ class App:
         # 编号问答按钮化：解析 prompt 里的「[N] 描述」逐项一钮；
         # 解析不出编号（兜底问答）才退回输入框。纯按钮点选，不绑任何键盘事件。
         # 三档视觉：危险项（立即重启）红、推荐项主色、其余中性、取消描边
-        opts = re.findall(r"\[(\d+)\]\s*([^\[\]]+)", prompt)
+        intro, opts, cancel_desc = parse_ask_prompt(prompt)
         if opts:
-            # 引导文本 = 第一个选项标记之前的部分（可能为空），选项描述归按钮
-            intro = re.split(r"\[\d+\]|\[回车[^\]]*\]", prompt, maxsplit=1)[0].strip()
+            body = ctk.CTkFrame(holder, fg_color="transparent")
             if intro:
                 add_label(intro)
-            body = ctk.CTkFrame(holder, fg_color="transparent")
-            body.pack(padx=16, pady=(10 if intro else 14, 14), fill="x")
+                body.pack(padx=16, pady=(10, 14), fill="x")
+            else:
+                body.pack(padx=16, pady=(14, 14), fill="x")
             want = "2" if "立即重启" in prompt else "1"
             for num, desc in opts:
-                desc = desc.strip()
                 if "立即重启" in desc:
                     fg, hover, tc = RED, "#c53a32", "#ffffff"
                 elif num == want:
@@ -1223,8 +1386,6 @@ class App:
                               font=(FONT_FAMILY, 12),
                               command=lambda n=num: answer(n)).pack(fill="x", pady=3)
             # 取消按钮：文字用取消项自身的说明（含语义，如「撤回指令恢复原模式」）
-            m_cancel = re.search(r"\[回车[^\]]*\]\s*([^\[\]]+)", prompt)
-            cancel_desc = m_cancel.group(1).strip() if m_cancel else "取消"
             ctk.CTkButton(body, text=cancel_desc,
                           anchor="w", width=560, height=34,
                           corner_radius=6, fg_color="transparent",
@@ -1300,6 +1461,8 @@ class App:
             vals = "\t".join(str(v) for v in self.tree.item(iid, "values"))
             lines.append(f"[{tags}]\t{vals}")
         lines.append(f"nv_rows: {self.nv_rows!r}")
+        # 驱动层独有（图形上下文表抓不到）的持有者数：紫底行只在它 >0 时才出现
+        lines.append(f"nv_only: {self._nv_only_count()}")
         # 明细条几何：验证「先 pack 占满底行」没回退（被挤成竖缝时 w 只有百余像素）
         lines.append(f"detail: w={self.detail.winfo_width()} "
                      f"wraplength={self.detail.cget('wraplength')} "
@@ -1314,6 +1477,18 @@ class App:
         # + 实际渲染宽度（>0 才算没被布局挤没）
         lines.append(f"retention: {self.retention_menu.get()!r} "
                      f"w={self.retention_menu.winfo_width()}")
+        # 固件直调开关：复选框渲染出宽度；选中态与它自己的变量一致
+        lines.append(f"firmware_chk: {self.firmware_chk.get() == 1} "
+                     f"w={self.firmware_chk.winfo_width()}")
+        # 控制中心可用性缓存（随 GcuInfo 一起从探测线程传回；空串 = 可用）
+        lines.append(f"gcu_down: {self._gcu_down!r}")
+        # NVIDIA 容器服务状态缓存（随探测线程传回；None = 还没查到）
+        lines.append(f"nv_services: {self._nv_svc_cache!r}")
+        # 持久设置缓存 + 救回按钮：验证徽章拿到了 UEFI 变量读数、按钮渲染出宽度
+        nv = self.nvram
+        lines.append(f"nvram: {None if nv is None else (nv.raw, nv.mode, nv.verified, nv.note)}")
+        lines.append(f"rescue_btn: {self.rescue_btn.cget('text')!r} "
+                     f"w={self.rescue_btn.winfo_width()}")
         # 状态栏几何：验证两行布局（evidence 须在徽章下一行且占全宽；
         # 单行回退时两者 y 相等）
         lines.append(f"statusbar: badge_y={self.mode_badge.winfo_y()} "
@@ -1372,6 +1547,24 @@ class App:
         except OSError as e:
             self.log_q.put(f"（日志保留设置保存失败，仅本次会话生效：{e}）\n")
         self._cleanup_aged_logs(LOG_RETENTION_DAYS[self.log_retention])
+
+    def _on_firmware_first(self):
+        """勾选即存 settings.json（引擎每次切省电时现读它）。存盘失败就把勾弹回去
+        并如实报：引擎读不到，留着勾等于骗人。"""
+        want = bool(self.firmware_var.get())
+        try:
+            eng.save_setting(eng.SETTINGS_FIRMWARE_FIRST, want)
+        except OSError as e:
+            self.firmware_var.set(not want)
+            self.log_q.put(f"（固件直调设置保存失败，没有生效：{e}）\n")
+            return
+        if want:
+            self.log_q.put("[设置] 固件直调已开启：混合模式下的「核显省电」不经过控制中心，"
+                           "直接调固件让独显下线。控制中心不会记这个状态（仍显示混合模式），"
+                           "重启后回到混合模式。\n")
+        else:
+            self.log_q.put("[设置] 固件直调已关闭：「核显省电」回到控制中心路线"
+                           "（控制中心不可用时仍会自动改走固件）。\n")
 
     def _cleanup_aged_logs(self, days):
         """days 三态：None=off 档不清理；-1=forever 档不清；>0=按天清理。

@@ -119,4 +119,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    import testguard
+    testguard.install()      # 没替掉的真实动作一调就炸；落盘位置全在临时目录
+    try:
+        sys.exit(main())
+    finally:
+        testguard.uninstall()

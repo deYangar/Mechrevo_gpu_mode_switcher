@@ -29,6 +29,9 @@ def main() -> int:
             os.remove(os.path.join(ART, n))
         except OSError:
             pass
+    dump = os.environ.get("DGPU_TEST_DUMP")
+    if dump and os.path.isfile(dump):  # dump 同理：等的是「新文件出现」
+        os.remove(dump)
     pre = set(enum_windows())
     env = {**os.environ, "DGPU_TEST_OFFSCREEN": "1", "DGPU_TEST_AUTORUN": "1"}
     p = subprocess.Popen([sys.executable, os.path.join(PROJ, "dgpu_gui.py")],
@@ -55,7 +58,20 @@ def main() -> int:
         print(f"{'PASS' if ok1 else 'FAIL'}  截图 t1  {msg1}")
         time.sleep(4.0)
         ok2, msg2 = screenshot_png(hwnd, os.path.join(ART, "gui_verify_t2.png"))
-        print(f"{'PASS' if ok2 else 'FAIL'}  截图 t2（9s 存活）  {msg2}")
+        print(f"{'PASS' if ok2 and ok1 else 'FAIL'}  截图 t2（9s 存活）  {msg2}")
+
+        # 开了 dump 钩子：dump 在驱动层首轮到达后 10s 才写，等它落盘再关窗口
+        dump = os.environ.get("DGPU_TEST_DUMP")
+        if dump:
+            t0 = time.time()
+            while time.time() - t0 < 20:
+                if os.path.isfile(dump):
+                    print(f"PASS  dump 已落盘 {dump}")
+                    break
+                time.sleep(0.3)
+            else:
+                print("FAIL  dump 未落盘")
+                return 1
 
         user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
         t0 = time.time()

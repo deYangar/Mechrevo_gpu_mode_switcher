@@ -11,6 +11,8 @@ test_artifacts/
 docs/3040适配施工方案.md
 docs/通用化改造方案.md
 docs/CustomTkinter迁移方案.md
+docs/固件通道实测方案.md
+docs/真机反馈清单.md
 docs/gcu-switch-behavior.md
 docs/research-runtime-gpu-migration/
 docs/ask_dialog_dark.png

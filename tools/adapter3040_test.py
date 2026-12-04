@@ -183,6 +183,15 @@ def main() -> int:
         check(f"分线 {scen or '无线索'} → {want}", got == want, f"依据={got_src}")
 
     # ---------------- R5：eco lite 路由（mock 层，不真发令） ----------------
+    # R5-1 / R5-2 测的是控制中心路线上的路由，控制中心得「在线」：服务在跑 + MQTT 有应答。
+    # 离线替身会让省电编排改走固件直道（eco_route，2026-12-04）——改道后要管理员，
+    # 非管理员会提权重来，这一条曾把真的 --eco on --yes 拉起来（护栏现在拦着）
+    def _gcu_online(info):
+        info.connected, info.connect_note = True, "在线（测试注入）"
+        svc_state = eng._service_state
+        eng._service_state = lambda name: "4"
+        return svc_state
+
     # R5-1 gen30 + igpu_only=False + 词表含 lite → 改走 cmd_eco_lite(on=True)
     info = _make_info()
     saved = (eng.read_display_mode_state, eng.enrich_with_gcu_status,
@@ -195,10 +204,12 @@ def main() -> int:
     eng.enrich_with_gcu_status = lambda s, listen_secs=4.0: "ok"
     eng.probe_gcu = lambda *a, **k: info
     eng.cmd_eco_lite = lambda on: (calls.append(on), 7)[1]
+    svc_state = _gcu_online(info)
     try:
         out, rc = _capture(eng.cmd_eco_on, None, [])
     finally:
         _restore_eco_on(saved)
+        eng._service_state = svc_state
     check("R5-1 无MUX档→改走lite", calls == [True] and rc == 7
           and "改走官方运行时省电（lite）" in out,
           f"lite 调用={calls} rc={rc}")
@@ -212,13 +223,42 @@ def main() -> int:
     eng.enrich_with_gcu_status = lambda s, listen_secs=4.0: "ok"
     eng.probe_gcu = lambda *a, **k: info
     eng.cmd_eco_lite = lambda on: 0
+    svc_state = _gcu_online(info)
     try:
         out, rc = _capture(eng.cmd_eco_on, None, [])
     finally:
         _restore_eco_on(saved)
+        eng._service_state = svc_state
     check("R5-2 词表无lite→原拒绝", rc == 1
           and "X 本机不支持核显省电" in out and "lite" not in out,
           f"rc={rc}")
+
+    # R5-2b 控制中心离线 + 本机服务不在 → 同样的机器改走固件直道，不进 lite 也不拒绝
+    #      （改道后的编排另有替身；这里只验路由：不碰 lite、不报「不支持」）
+    info = _make_info()
+    saved = (eng.read_display_mode_state, eng.enrich_with_gcu_status,
+             eng.probe_gcu, eng.cmd_eco_lite, eng.is_admin, eng.cmd_fw_remove)
+    fw_calls = []
+
+    def no_lite(on):
+        raise AssertionError("控制中心离线时不该进 lite")
+    eng.read_display_mode_state = lambda: st_hybrid
+    eng.enrich_with_gcu_status = lambda s, listen_secs=4.0: "ok"
+    eng.probe_gcu = lambda *a, **k: info
+    eng.cmd_eco_lite = no_lite
+    eng.is_admin = lambda: True
+    eng.cmd_fw_remove = lambda **kw: (fw_calls.append(kw), 4)[1]
+    svc_state = eng._service_state
+    eng._service_state = lambda name: ""          # 服务查不到 = 控制中心没装
+    try:
+        out, rc = _capture(eng.cmd_eco_on, None, [], auto_yes=True)
+    finally:
+        (eng.read_display_mode_state, eng.enrich_with_gcu_status,
+         eng.probe_gcu, eng.cmd_eco_lite, eng.is_admin, eng.cmd_fw_remove) = saved
+        eng._service_state = svc_state
+    check("R5-2b 控制中心没装→改走固件直道（不进 lite、不报不支持）",
+          rc == 4 and len(fw_calls) == 1 and fw_calls[0].get("auto_yes") is True
+          and "改走固件直道" in out and "可能没装" in out, f"rc={rc} fw={fw_calls}")
 
     # R5-3 3e：lite 机型 pnp_disabled → 「已在 lite 省电态」rc=0
     st_pnp = eng.DisplayModeState(
@@ -496,4 +536,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    import testguard
+    testguard.install()      # 没替掉的真实动作一调就炸；落盘位置全在临时目录
+    try:
+        sys.exit(main())
+    finally:
+        testguard.uninstall()

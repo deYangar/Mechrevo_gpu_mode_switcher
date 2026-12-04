@@ -46,11 +46,23 @@ def main() -> int:
         if m:
             tags_seen.update(t for t in m.group(1).split(",") if t)
     check("行数据存在", len(row_lines) >= 1, f"{len(row_lines)} 行")
+    # nvdrv（紫底行）只在有「图形上下文表抓不到的驱动层持有者」时出现：
+    # 持有者都在 WDDM 表里时它们走普通行、 mods 列并入 NV 模块，没有紫底行
+    #（2026-12-03 提权实测：nv_rows 非空但全是 WDDM 可见进程 → 无 nvdrv）。
+    # nv_only 就是这类持有者的数量，与紫底行同源（_nv_only_count），必须一致
+    nvo = next((l for l in lines if l.startswith("nv_only:")), "")
+    m_nv = re.search(r"nv_only: (\d+)", nvo)
+    nv_only = int(m_nv.group(1)) if m_nv else -1
+    check("nv_only 行可读", nv_only >= 0, nvo)
     for t in ("new", "igpu", "nvdrv", "prot"):
         # prot 通常必现（System 等系统组件）；new/igpu 依赖运行态（igpu 默认
-        # 不含核显行、new 依赖新进程出现）——可现即可，prot/nvdrv 场景性
-        if t in ("prot", "nvdrv"):
+        # 不含核显行、new 依赖新进程出现）——可现即可
+        if t == "prot":
             check(f"tag {t} 出现", t in tags_seen, sorted(tags_seen))
+        elif t == "nvdrv":
+            check("紫底行与驱动层独有者一致",
+                  ("nvdrv" in tags_seen) == (nv_only > 0),
+                  f"nv_only={nv_only} tags={sorted(tags_seen)}")
         else:
             print(f"INFO  tag {t}: {'现' if t in tags_seen else '未现（依赖运行态）'}")
 
@@ -95,6 +107,7 @@ def main() -> int:
     check("徽章文本非空", "badge: '" in badge and len(badge) > len("badge: ''"), badge[:60])
     ev = next((l for l in lines if "evidence:" in l), "")
     check("三凭证含内屏/PnP/DXGI", all(k in ev for k in ("内屏", "PnP", "DXGI")), ev[:80])
+    check("凭证行含持久设置", "持久:" in ev, ev[-60:])
 
     # 8) 状态栏两行几何
     sb = next((l for l in lines if l.startswith("statusbar:")), "")
@@ -129,6 +142,26 @@ def main() -> int:
     check("日志保留下拉渲染+合法档", bool(m) and m.group(1) in
           ("不开启", "保留 3 天", "保留 7 天", "保留 30 天", "不自动清理")
           and int(m.group(2)) > 0, ret)
+
+    # 13) 持久设置缓存到位（后台读 UEFI 变量的线程已回消息；非管理员下 raw 为 None）
+    #     + 救回按钮渲染出宽度
+    nvl = next((l for l in lines if l.startswith("nvram:")), "")
+    check("持久设置缓存到位", nvl.startswith("nvram: ("), nvl[:90])
+    rb = next((l for l in lines if l.startswith("rescue_btn:")), "")
+    m = re.search(r"w=(\d+)", rb)
+    check("救回按钮渲染 w>0", bool(m) and int(m.group(1)) > 0, rb)
+
+    # 14) 固件直调开关：渲染出宽度（>0）；选中态是布尔。不假设默认关——
+    #     settings.json 可能记着用户上次勾过
+    fw = next((l for l in lines if l.startswith("firmware_chk:")), "")
+    m = re.search(r"firmware_chk: (True|False) w=(\d+)", fw)
+    check("固件直调开关渲染 w>0", bool(m) and int(m.group(2)) > 0, fw)
+
+    # 15) NVIDIA 容器服务缓存到位：随控制中心探测一起查、作为第二条消息传回。
+    #     None = 探测线程还没回消息（或查询失败）；到了就是一张状态码表
+    nvs = next((l for l in lines if l.startswith("nv_services:")), "")
+    check("容器服务缓存到位", nvs.startswith("nv_services: {") and nvs != "nv_services: {}",
+          nvs[:110])
 
     n_ok = sum(results)
     print(f"--- {n_ok}/{len(results)} PASS ---")

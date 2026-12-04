@@ -22,6 +22,7 @@ import ctypes
 import json
 import os
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -766,6 +767,140 @@ def _read_igpuonly() -> int | None:
     return None
 
 
+# --- 持久显示设置（UEFI 变量，重启后按它套用）---
+# 同方模具把显示模式存在 UEFI 变量 OemMagicVariable 的第 98 字节（OemDisplayMode）。
+# 偏移 98 三处印证：控制中心程序里的结构体定义、BIOS 里套用模式的那段代码读的
+# 也是第 98 字节、本机混合模式实测值 0x04。与「此刻内屏由谁驱动」是两回事：
+# 那是运行时实况（凭证 A），这是固件认的设置，下次开机按它走。
+NVRAM_OEM_GUID = "{9F33F85C-13CA-4FD1-9C4A-96217722C593}"
+NVRAM_OEM_VARIABLE = "OemMagicVariable"
+NVRAM_DISPLAY_MODE_OFFSET = 98
+
+# 取值按 CPU 平台分（同一个 1：Intel 是仅核显，AMD 是独显直连）。
+# verified：Intel 的 4/2 经 BIOS 代码与本机实测印证；其余取值来自第三方控制
+# 中心项目的常量表，未经真机比对——展示时如实标注，不当定论。
+_INTEL_NVRAM_MODES = {4: ("hybrid", True), 2: ("dgpu_direct", True),
+                      1: ("igpu_only", False)}
+_AMD_NVRAM_MODES = {0: ("hybrid", False), 1: ("dgpu_direct", False),
+                    2: ("igpu_only", False)}
+
+
+@dataclass
+class NvramDisplayMode:
+    raw: int | None = None        # 第 98 字节原始值；None = 读不到
+    mode: str = ""                # hybrid / dgpu_direct / igpu_only / unknown；空 = 读不到
+    verified: bool = False        # 该取值是否经真机印证
+    vendor: str = "unknown"       # intel / amd / unknown
+    note: str = ""                # 读不到的原因
+
+
+def decode_nvram_display_mode(raw: int | None, vendor: str) -> tuple[str, bool]:
+    """第 98 字节 → (模式, 是否经真机印证)；读不到给 ("", False)。
+
+    平台认不出时不拿任何一家的表猜（同一个取值 Intel 是仅核显、AMD 是直连）。
+    """
+    if raw is None:
+        return "", False
+    table = {"intel": _INTEL_NVRAM_MODES, "amd": _AMD_NVRAM_MODES}.get(vendor)
+    if table is None:
+        return "unknown", False
+    return table.get(raw, ("unknown", False))
+
+
+def cpu_vendor() -> str:
+    """CPU 厂商（注册表 VendorIdentifier，不依赖 WMI）：intel / amd / unknown。"""
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+            v, _t = winreg.QueryValueEx(k, "VendorIdentifier")
+    except OSError:
+        return "unknown"
+    u = str(v).upper()
+    if "INTEL" in u:
+        return "intel"
+    if "AMD" in u:
+        return "amd"
+    return "unknown"
+
+
+_advapi32 = None
+
+
+def _load_advapi32():
+    """advapi32 惰性单例（同 _load_kernel32 的模式），令牌特权用。"""
+    global _advapi32
+    if _advapi32 is None:
+        lib = ctypes.WinDLL("advapi32", use_last_error=True)
+        lib.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD,
+                                         ctypes.POINTER(wintypes.HANDLE)]
+        lib.OpenProcessToken.restype = wintypes.BOOL
+        lib.LookupPrivilegeValueW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p]
+        lib.LookupPrivilegeValueW.restype = wintypes.BOOL
+        lib.AdjustTokenPrivileges.argtypes = [wintypes.HANDLE, wintypes.BOOL, ctypes.c_void_p,
+                                              wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p]
+        lib.AdjustTokenPrivileges.restype = wintypes.BOOL
+        _advapi32 = lib
+    return _advapi32
+
+
+class _TOKEN_PRIVILEGES(ctypes.Structure):
+    _fields_ = [("PrivilegeCount", wintypes.ULONG), ("Luid", _LUID),
+                ("Attributes", wintypes.ULONG)]
+
+
+def _read_firmware_variable(name: str, guid: str) -> bytes | None:
+    """读一条 UEFI 变量（GetFirmwareEnvironmentVariableW）；不存在返回 None。
+
+    读 UEFI 变量要 SeSystemEnvironmentPrivilege，只有管理员令牌里有——
+    非管理员抛 OSError，调用方照常展示其余凭证。只读，不写固件。
+    """
+    k = _load_kernel32()
+    adv = _load_advapi32()
+    k.GetCurrentProcess.restype = wintypes.HANDLE
+    k.GetFirmwareEnvironmentVariableW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR,
+                                                  ctypes.c_void_p, wintypes.DWORD]
+    k.GetFirmwareEnvironmentVariableW.restype = wintypes.DWORD
+    token = wintypes.HANDLE()
+    if not adv.OpenProcessToken(k.GetCurrentProcess(), 0x0008 | 0x0020, ctypes.byref(token)):
+        raise OSError(ctypes.get_last_error(), "OpenProcessToken 失败")
+    try:
+        luid = _LUID()
+        if not adv.LookupPrivilegeValueW(None, "SeSystemEnvironmentPrivilege", ctypes.byref(luid)):
+            raise OSError(ctypes.get_last_error(), "LookupPrivilegeValue 失败")
+        tp = _TOKEN_PRIVILEGES(1, luid, 0x00000002)  # SE_PRIVILEGE_ENABLED
+        ctypes.set_last_error(0)
+        adv.AdjustTokenPrivileges(token, False, ctypes.byref(tp), 0, None, None)
+        if ctypes.get_last_error() == 1300:  # ERROR_NOT_ALL_ASSIGNED：令牌里没有该特权
+            raise OSError(1300, "读 UEFI 变量需要管理员权限")
+        buf = ctypes.create_string_buffer(4096)
+        n = k.GetFirmwareEnvironmentVariableW(name, guid, buf, 4096)
+        if n == 0:
+            err = ctypes.get_last_error()
+            if err == 203:  # ERROR_ENVVAR_NOT_FOUND
+                return None
+            raise OSError(err, f"读 UEFI 变量 {name} 失败")
+        return buf.raw[:n]
+    finally:
+        k.CloseHandle(token)
+
+
+def read_nvram_display_mode() -> NvramDisplayMode:
+    """读 OemMagicVariable 第 98 字节并解码。读不到时 raw=None、note 写明原因。"""
+    res = NvramDisplayMode(vendor=cpu_vendor())
+    try:
+        raw = _read_firmware_variable(NVRAM_OEM_VARIABLE, NVRAM_OEM_GUID)
+    except OSError as e:
+        res.note = e.strerror or str(e)   # 只取消息本身，不带 [Errno 1300] 前缀
+        return res
+    if raw is None or len(raw) <= NVRAM_DISPLAY_MODE_OFFSET:
+        res.note = (f"变量 {NVRAM_OEM_VARIABLE} 不存在或长度不足"
+                    f"（{0 if raw is None else len(raw)} 字节）——非同方模具？")
+        return res
+    res.raw = raw[NVRAM_DISPLAY_MODE_OFFSET]
+    res.mode, res.verified = decode_nvram_display_mode(res.raw, res.vendor)
+    return res
+
+
 # GCU 意图回报的状态字段别名族（MechrevoHw.cs FirstField 实录）
 DIRECT_STATUS_KEYS = ("DiscreteGpuDirectConnectionSwitch_Status",
                       "DGpuDirectConnectionSwitch_Status", "DGPU_DIRECT_STATUS")
@@ -811,6 +946,15 @@ class DisplayModeState:
     panel_paths: list[str] = field(default_factory=list)
     gcu_direct_status: str = ""            # 凭证 B：GCU 意图回报原文（enrich 填充）
     gcu_igpu_status: str = ""
+    # 持久设置（UEFI 变量第 98 字节，见 read_nvram_display_mode）：与实况是两回事
+    persistent: str = ""                   # hybrid / dgpu_direct / igpu_only / unknown；空 = 读不到
+    persistent_raw: int | None = None
+    persistent_verified: bool = False
+    persistent_vendor: str = "unknown"
+    persistent_note: str = ""
+    # NVIDIA 容器服务状态码（sc query：4 运行 / 1 停止 / 空串 没装）；None = 这次没查。
+    # 查一次要起几个 sc 子进程，只在 --status 与界面探测里查，不进每秒采样
+    nv_services: dict[str, str] | None = None
 
     @property
     def gcu_intent(self) -> int | None:
@@ -856,6 +1000,32 @@ class DisplayModeState:
                 return "direct_pending"
         return base
 
+    @property
+    def persistent_hint(self) -> str:
+        """持久设置与实况矛盾时的提醒（重启后会回到哪）；不矛盾或读不到给空串。
+
+        省电态下持久设置为混合是正常现象（省电是运行时开关，不写 UEFI），不提醒。
+        """
+        base = self.base_mode
+        if base == "hybrid" and self.persistent == "dgpu_direct":
+            return "持久设置是独显直连：重启后会回到独显直连"
+        if base == "dgpu_direct" and self.persistent in ("hybrid", "igpu_only"):
+            return ("持久设置是" + MODE_LABELS[self.persistent].split("（")[0]
+                    + "：重启后会退出独显直连")
+        return ""
+
+    @property
+    def persistent_text(self) -> str:
+        """持久设置一行的展示文本（--status 与固件通道 Probe 共用）。"""
+        name = {"hybrid": "混合模式", "dgpu_direct": "独显直连", "igpu_only": "仅核显",
+                "unknown": "未知取值"}.get(self.persistent, self.persistent)
+        if not self.persistent:
+            return f"读不到 —— {self.persistent_note or '未读取'}"
+        raw = "?" if self.persistent_raw is None else f"0x{self.persistent_raw:02X}"
+        trust = "" if self.persistent_verified else "；该取值未经真机验证"
+        return (f"{NVRAM_OEM_VARIABLE}[{NVRAM_DISPLAY_MODE_OFFSET}] = {raw} → {name}"
+                f"（{self.persistent_vendor} 平台，重启后按它走{trust}）")
+
 
 def read_display_mode_state() -> DisplayModeState:
     dxgi_names: list[str] = []
@@ -885,12 +1055,27 @@ def print_mode_state(st: DisplayModeState) -> None:
         print(f"  DXGI 可见独显: {'; '.join(st.dxgi_names)}")
     else:
         print("  DXGI 枚举不到独显（适配器已从图形栈消失）")
+    online = [inst for inst, p in st.problems if p == "online"]
+    if online:
+        power = device_power_state(online[0])
+        if power:
+            print(f"  独显电源状态: {power}（只读查询，不唤醒；D3 = 空闲断电，用到时回 D0）")
     if st.igpu_only is not None:
         intent = "核显省电意图" if st.igpu_only else "混合模式意图"
         print(f"  GCU 注册表 IGPUonly = {st.igpu_only}（{intent}）")
     if st.gcu_direct_status or st.gcu_igpu_status:
         print(f"  GCU 意图回报: 直连={st.gcu_direct_status or '—'}"
               f"  核显省电={st.gcu_igpu_status or '—'}")
+    print(f"  持久设置: {st.persistent_text}")
+    if st.persistent_hint:
+        print(f"  注意：{st.persistent_hint}")
+    if st.nv_services is not None:
+        print(f"  NVIDIA 服务: {nv_services_text(st.nv_services)}")
+    broken = hybrid_intact_reason(st)
+    if broken:
+        print(f"  ! 混合模式不完整：{broken}")
+        print("    独显在线、账本或容器服务却停在省电那半边，英伟达控制面板 / 托盘 / 覆盖层可能用不了；"
+              "用 --hybrid（界面上点「混合模式」）退回完整的混合模式")
 
 
 # === GCU 控制通道段（MQTT，与官方控制中心同路线）===
@@ -1518,6 +1703,38 @@ def probe_gcu(listen_secs: float = 4.0) -> GcuInfo:
                    credential_prefix=prefix, credential_source=cred_src)
 
 
+# 控制中心后台的服务名。GCUService 是 GCUBridge 拉起的子进程，不是独立服务
+#（2026-12-04 本机 sc query 实测：只有 GCUBridge 一条）
+GCU_SERVICE = "GCUBridge"
+
+
+def gcu_unavailable_reason(info: GcuInfo) -> str:
+    """控制中心此刻用不了的原因；空串 = 可用。
+
+    服务查不到 = 没装；服务在但 MQTT 没拿到回报 = 装了没在跑（或通道被占）。
+    省电编排的改道判定与界面共用，口径只有这一处。
+    """
+    if not _service_state(GCU_SERVICE):
+        return "没找到控制中心后台服务（GCUBridge），控制中心可能没装"
+    if not info.connected:
+        return f"控制中心后台没有应答（{info.connect_note}）"
+    return ""
+
+
+def eco_route(info: GcuInfo) -> tuple[str, str]:
+    """混合态切核显省电走哪条路 → ("gcu" | "firmware", 原因)。
+
+    勾了固件直调（settings.json 的 firmware_first）→ 固件；没勾但控制中心不可用
+    → 也走固件；其余走控制中心。
+    """
+    if firmware_first_enabled():
+        return "firmware", "设置里勾了固件直调（不经过控制中心）"
+    why = gcu_unavailable_reason(info)
+    if why:
+        return "firmware", f"控制中心不可用：{why}"
+    return "gcu", ""
+
+
 def print_gcu_info(info: GcuInfo) -> None:
     """--gcu-info 诊断输出：探测结果全量打印（README 截图 / 真机反馈口径）。"""
     print("=== GCU 探测结果 ===")
@@ -1545,6 +1762,9 @@ def print_gcu_info(info: GcuInfo) -> None:
     slot = f"（槽位 {info.client_id}，前缀 {info.credential_prefix}" \
            f"：{info.credential_source}）" if info.client_id else ""
     print(f"GCU 通道: {info.connect_note}{slot}")
+    down = gcu_unavailable_reason(info)
+    print(f"控制中心后台: {'可用' if not down else down}"
+          + ("；混合态切省电将改走固件直道" if down else ""))
     if info.connected:
         if info.direct_status or info.igpu_status:
             print(f"GCU 意图回报: 直连={info.direct_status or '—'}"
@@ -1576,6 +1796,75 @@ def enrich_with_gcu_status(st: DisplayModeState,
     st.gcu_direct_status = str(first_field(raw, *DIRECT_STATUS_KEYS) or "")
     st.gcu_igpu_status = str(first_field(raw, *IGPU_STATUS_KEYS) or "")
     return "ok"
+
+
+def enrich_with_nvram(st: DisplayModeState) -> NvramDisplayMode:
+    """把持久设置（UEFI 变量）填进 st。
+
+    读 UEFI 变量要走一次固件、还要管理员，不进每秒采样：
+    --status 与 GUI 启动/切换结束后各读一次。
+    """
+    nv = read_nvram_display_mode()
+    st.persistent = nv.mode
+    st.persistent_raw = nv.raw
+    st.persistent_verified = nv.verified
+    st.persistent_vendor = nv.vendor
+    st.persistent_note = nv.note
+    return nv
+
+
+NV_SVC_STATE_LABELS = {"4": "运行中", "1": "已停止", "": "不存在"}
+
+
+def nv_services_text(states: dict[str, str]) -> str:
+    """NVIDIA 容器服务状态一行（--status 与固件通道状态页共用）。"""
+    return "；".join(f"{s}={NV_SVC_STATE_LABELS.get(v, '状态码 ' + v)}"
+                    for s, v in states.items())
+
+
+def enrich_with_nv_services(st: DisplayModeState) -> dict[str, str]:
+    """查 NVIDIA 容器服务状态码填进 st（每个服务一次 sc query 子进程）。"""
+    st.nv_services = {s: _service_state(s) for s in FW_NV_SERVICES}
+    return st.nv_services
+
+
+def stopped_nv_services(states: dict[str, str] | None) -> list[str]:
+    """装了却没在运行的 NVIDIA 容器服务（没装的、运行中的都不算）。"""
+    return [s for s, v in (states or {}).items() if v not in ("", "4")]
+
+
+def hybrid_defects(st: DisplayModeState) -> list[str]:
+    """实况是混合模式时不完整的地方；完整、或不是混合实况，给空表。
+
+    「省电只做了一半」的形态（2026-12-04 实录）：控制中心收到省电命令后先翻省电账本、
+    停 NVIDIA 容器服务，再让 EC 断开独显；后半截没成，机器就停在独显在线、内屏走核显、
+    账本记着省电开、容器服务停着。只看设备节点和内屏路由的话它就是混合模式，
+    英伟达控制面板、托盘、覆盖层全用不了却处处显示正常。
+    只读 st 上现成的凭证，不起子进程——调用方先把账本与服务状态 enrich 进来。
+    """
+    if st.base_mode != "hybrid":
+        return []
+    defects: list[str] = []
+    if resolve_igpu_status(st.gcu_igpu_status) == 0:
+        defects.append("省电账本记着开启")
+    stopped = stopped_nv_services(st.nv_services)
+    if stopped:
+        defects.append("NVIDIA 容器服务停着（" + "、".join(stopped) + "）")
+    return defects
+
+
+def hybrid_intact_reason(st: DisplayModeState) -> str:
+    """hybrid_defects 的单句文本；完整给空串。"""
+    return "、".join(hybrid_defects(st))
+
+
+def _read_igpu_ledger(listen_secs: float = 4.0) -> tuple[str, str]:
+    """读一次省电账本 → (通道状态, 账本原文)；通道不通时账本原文为空。"""
+    status, events = gcu_mqtt_command(GCU_GETSTATUS_CMD, listen_secs=listen_secs,
+                                      stop_keys=IGPU_STATUS_KEYS)
+    if status != "ok":
+        return status, ""
+    return "ok", str(first_field(merge_gcu_events(events), *IGPU_STATUS_KEYS) or "")
 
 
 def wait_for_mode(target: str, timeout_sec: float = 180.0,
@@ -1629,11 +1918,8 @@ NV_COMPONENT_NAMES = {
 
 def nv_components_alive() -> list[str]:
     """NV 自家组件存活名单（去重进程名，按名排序）。tasklist 查不动返回空。"""
-    try:
-        out = subprocess.run(["tasklist", "/fo", "csv", "/nh"],
-                             capture_output=True, timeout=8
-                             ).stdout.decode("gbk", "replace")
-    except (OSError, subprocess.TimeoutExpired):
+    rc, out = _run_console(["tasklist", "/fo", "csv", "/nh"], timeout=8)
+    if rc != 0:
         return []  # 查不动当退光——不 block 重发，后面还有循环兜底
     alive = set()
     for line in out.splitlines():
@@ -1783,19 +2069,39 @@ def ask(prompt: str, default: str = "") -> str:
         return default
 
 
+def _process_name_alive(name: str) -> bool:
+    """这个映像名的进程还有没有在跑的（tasklist 全表，按首列精确比对）。
+
+    查不动按「不在」算：这里只用来给一次已经发出过的结束指令补判结果，
+    调用方随后的复查段还会再清点一遍。
+    """
+    rc, out = _run_console(["tasklist", "/FO", "CSV", "/NH"], timeout=15)
+    want = name.lower()
+    return rc == 0 and any(line.split('","', 1)[0].strip('"').lower() == want
+                           for line in out.splitlines())
+
+
 def kill_by_name(name: str) -> tuple[bool, str]:
     """taskkill /F /T /IM：按映像名强杀全部同名进程及各自的进程树。
 
     必须提权调用——否则对以管理员运行的软件（HwMonitor/GamePP 等）直接拒绝访问。
-    返回码 128 = 该名进程已不在：常见于父进程先被杀、子进程已随树退出（2026-11-13
-    实测 HwMonitor64 随 GamePP 树退出后按名再杀报此码），按已结束算成功，复查段会兜底验证。
+    成败按结果判，不只看 taskkill 的回话：返回码 128 = 该名进程已不在，常见于父进程
+    先被杀、子进程已随树退出（2026-11-13 实测 HwMonitor64 随 GamePP 树退出后按名再杀
+    报此码）。2026-12-04 实弹还遇到子进程仍在退出途中的情形：枚举时看得见、终止时
+    已经没了，taskkill 报「无法终止 PID…没有此任务的实例在运行」，人已经走了却被显示成
+    失败。所以其它非 0 码不再直接当失败，最多再等 3 秒看这个名字的进程消不消失，
+    还在才是真失败，原文照报。复查段另有一道兜底。
     """
-    r = subprocess.run(["taskkill", "/F", "/T", "/IM", name],
-                       capture_output=True)
-    if r.returncode == 128:
+    rc, msg = _run_console(["taskkill", "/F", "/T", "/IM", name], timeout=30)
+    if rc in (0, 128):
         return True, ""
-    msg = (r.stderr or r.stdout or b"").decode("gbk", "replace").strip().replace("\n", " | ")
-    return r.returncode == 0, msg
+    deadline = time.monotonic() + 3.0
+    while True:
+        if not _process_name_alive(name):
+            return True, ""
+        if time.monotonic() >= deadline:
+            return False, msg.replace("\n", " | ")
+        time.sleep(0.3)
 
 
 def relaunch_elevated_eco(extra_args: str = "") -> bool:
@@ -1838,6 +2144,42 @@ def app_base_dir() -> str:
     #（logs/、settings.json）必须放在 exe 旁
     return os.path.dirname(sys.executable if getattr(sys, "frozen", False)
                            else os.path.abspath(__file__))
+
+
+def settings_path() -> str:
+    return os.path.join(app_base_dir(), "settings.json")
+
+
+def load_settings() -> dict:
+    """读 settings.json；缺失 / 损坏 / 顶层不是对象给空 dict（调用方按默认值走）。"""
+    try:
+        with open(settings_path(), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_setting(key: str, value) -> None:
+    """改一个键、其余键原样保留（读-改-写；tmp + 替换防半截文件）。
+
+    IO 异常原样抛给调用方如实展示。
+    """
+    data = load_settings()
+    data[key] = value
+    tmp = settings_path() + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, settings_path())
+
+
+# 「核显省电不经控制中心、直接调固件」开关在 settings.json 里的键（界面复选框写、
+# 省电编排读；命令行与界面同一个文件）
+SETTINGS_FIRMWARE_FIRST = "firmware_first"
+
+
+def firmware_first_enabled() -> bool:
+    return load_settings().get(SETTINGS_FIRMWARE_FIRST) is True
 
 
 def eco_log_path(prefix: str = "eco") -> str:
@@ -1972,11 +2314,42 @@ def _eco_on_from_direct(st: DisplayModeState) -> int:
     return rc
 
 
+def _eco_on_firmware(why: str, counters: GpuCounters, adapters_meta: list[Adapter],
+                     auto_yes: bool, keep_names: set[str] | None) -> int:
+    """混合态 → 核显省电，固件直道（直调固件让独显下线，不经过控制中心）。
+
+    编排就是 --fw remove 那一套（清场 → 停 NVIDIA 服务 → 等空闲断电 → 固件下线
+    → 验证），这里只负责说明为什么改道、要管理员。控制中心不记这个状态。
+    --keep 是控制中心路线清场的豁免名单，固件直道的清场不认豁免：带着它不改道，
+    否则名单里的软件会被照杀。
+    """
+    print(f"\n{why}")
+    print("改走固件直道：直接调固件让独显下线，不经过控制中心。")
+    print("  控制中心不记这个状态，切换后它仍显示混合模式；重启后回到混合模式。")
+    if keep_names:
+        print("\nX --keep 豁免名单只对控制中心路线的清场有效，固件直道的清场不认豁免。")
+        print("  去掉 --keep 重试，或先恢复控制中心后台。未做任何改动。")
+        return 1
+    if not is_admin():
+        print("\n固件命令与设备操作需要管理员，提权继续…")
+        if relaunch_elevated_eco(" --yes" if auto_yes else ""):
+            print("已在提权的新窗口继续，本窗口退出。")
+            print(f"完整输出与日志见项目 logs/ 目录（{os.path.dirname(eco_log_path())}）")
+            return 0
+        print("提权被取消，退出。")
+        return 1
+    print("（已提权运行）")
+    return cmd_fw_remove(auto_yes=auto_yes, counters=counters, adapters_meta=adapters_meta)
+
+
 def cmd_eco_on(counters: GpuCounters, adapters_meta: list[Adapter],
                auto_yes: bool = False, keep_names: set[str] | None = None) -> int:
     """切核显省电（真切换）：检测独显持有 → 清场 → 发 GCU 同款 MQTT 命令 → 凭证验证。
 
-    直连/直连待重启态走 _eco_on_from_direct（MUX 重启直达，官方三模档实录）。
+    混合态下先定走哪条路（eco_route）：默认控制中心；控制中心不可用、或设置里勾了
+    固件直调 → 改走 _eco_on_firmware（--fw remove 那套编排，不经控制中心）。
+    直连/直连待重启态走 _eco_on_from_direct（MUX 重启直达，官方三模档实录）——
+    这条只能经控制中心，固件通道在直连态会黑屏。
     auto_yes：清场确认自动应答 1（无人值守跑法；GUI 不传，走问答框）。
     keep_names：清场豁免名单（小写进程名）；其余候选照杀、豁免者保留在场——
     受控实验用（如只留 steam.exe/Everything.exe，实测它们是否挡 GCU 判据）。
@@ -2021,6 +2394,10 @@ def cmd_eco_on(counters: GpuCounters, adapters_meta: list[Adapter],
     # 无 MUX 省电档（能力位/词表）但词表含官方运行时省电族 → 改走 lite，
     # 30 系 / 40 双模档在此自动进 lite；40 未定与 50 系走原路径
     info = probe_gcu()
+    # 改道在能力前置之前：固件直道不看控制中心的能力位与词表
+    route, why = eco_route(info)
+    if route == "firmware":
+        return _eco_on_firmware(why, counters, adapters_meta, auto_yes, keep_names)
     lite_ok = "GPU_POWERSAVEINGMODE" in info.vocab
     if info.igpu_only is False or "IGPU_ONLY_CONNECT_RB_ON" not in info.vocab:
         if lite_ok:
@@ -2138,14 +2515,22 @@ def cmd_eco_on(counters: GpuCounters, adapters_meta: list[Adapter],
     #    余量再重发，基本必中（官方 UI 是定时盲重发，连发 4 次耗 25s）。保留 3 次
     #    循环兜底；stop_keys 让判据码一到就返回，不傻等 listen 满 8s。
     print("\n--- 发送切换命令（GCU 控制通道，与控制中心点击同路线）---")
+    # 发令前记下在跑的容器服务：控制中心收到命令会先停掉它们，切换没成时只拉回这份名单
+    nv_running = [s for s in FW_NV_SERVICES if _service_state(s) == "4"]
     events: list[tuple[str, str]] = []
+    sent_any = False
     for attempt in range(1, 4):
         status, events = gcu_mqtt_command(GCU_ECO_ON_CMD, listen_secs=8.0,
                                           stop_keys=("CheckDGpuStatusforIGpuOnlyOnSuccess",))
         if status != "ok":
             print(f"X GCU 控制通道不可用：{status}")
-            print("  请确认机械革命控制中心后台（GCUBridge / GCUService）在运行后重试。")
-            return 1
+            if not sent_any:
+                # 一条都没发出去：控制中心没收到命令，机器没被改动
+                print("  请确认机械革命控制中心后台（GCUBridge / GCUService）在运行后重试。")
+                return 1
+            print("  前面的命令已经送达，控制中心可能已经动了手：接着验证，没成就撤回做掉的部分。")
+            break
+        sent_any = True
         print(f"  ✓ 命令已送达（IGPU_ONLY_CONNECT_RB_ON，第 {attempt} 次）")
         print_gcu_events(events)
         if not gcu_rejected(events):
@@ -2162,11 +2547,8 @@ def cmd_eco_on(counters: GpuCounters, adapters_meta: list[Adapter],
                 print("    40s 内 NV 组件未退光，照常重发兜底")
     rejected = gcu_rejected(events)
 
-    res = None
     if rejected:
-        print("\nX 三次命令均被判据码 1（判「显卡使用中」），不再空等。当前状态：")
-        res = read_display_mode_state()
-        print_mode_state(res)
+        print("\nX 三次命令均被判据码 1（判「显卡使用中」），不再空等。")
     else:
         print("\n--- 验证切换（轮询 PnP problem code / DXGI / IGPUonly，上限 100 秒）---")
         res = wait_for_mode("igpu_only", timeout_sec=100.0)
@@ -2174,8 +2556,20 @@ def cmd_eco_on(counters: GpuCounters, adapters_meta: list[Adapter],
             print("\n✓ 核显省电切换成功（官方路径，EC 级断开）：")
             print_mode_state(res)
             return 0
-        print("\nX 100 秒内未检测到 EC 级断开，切换未完成。当前状态：")
+        print("\nX 100 秒内未检测到 EC 级断开，切换未完成。")
+    # 失败汇合处。控制中心收到命令后先翻账本、停容器服务，再让 EC 断开独显：走到这里说明
+    # 后半截没成，前半截可能已经落了，撤回（2026-12-04 实录：账本翻了、两个容器服务停着、
+    # 独显在线，英伟达的软件全用不了，而工具处处显示混合模式）。验证刚结束才生效的
+    # 极窄竞态在这里兜住：独显已经离场就不撤回，按成功算
+    res = read_display_mode_state()
+    if res.mode == "igpu_only":
+        print("\n✓ 切换在验证结束后才生效：独显已离场。")
         print_mode_state(res)
+        return 0
+    print("当前状态：")
+    print_mode_state(res)
+    _revert_partial_eco_on(nv_running)
+
     st2, ev2 = gcu_mqtt_command('{"Action": "GETSTATUS"}', listen_secs=4.0)
     if st2 == "ok":
         print_gcu_events(ev2)
@@ -2191,6 +2585,91 @@ def cmd_eco_on(counters: GpuCounters, adapters_meta: list[Adapter],
         print(f"  pid {pid:<7} {name}  [{', '.join(sorted(mods))}]")
     print("可处理后重跑 --eco 再试；或用 --status 随时查看当前模式。")
     return 1
+
+
+def _revert_partial_eco_on(nv_running: list[str] | None = None) -> bool:
+    """把「省电只做了一半」的机器退回完整的混合模式。返回是否确认完整。
+
+    控制中心收到省电命令（IGPU_ONLY_CONNECT_RB_ON）不是一个整体：先翻省电账本、停
+    NVIDIA 容器服务，再让 EC 断开独显。后半截没成时前半截已经落了，机器停在半截：
+    独显在线、内屏走核显、账本记着省电开、容器服务停着（2026-12-04 实录：英伟达控制
+    面板、托盘、覆盖层全用不了，而工具处处显示混合模式，--eco off / --hybrid 都报
+    「无需切换」）。调用方保证独显此刻在线。
+
+    顺序照当天的手工复原，先服务后账本。独显在线时发 RB_OFF 只翻账本，这只在容器服务
+    运行着的条件下实测过（12:40:38）；服务没拉回来就不发它，停在半路如实说。
+    nv_running 是发令前在跑的容器服务名单，只拉回这份名单里停着的；没有名单时
+    谁停着启谁（与 --rescue 同口径）。前半截根本没落的（账本没翻、服务都在）不动。
+    """
+    print("\n--- 退回混合模式：撤掉控制中心已经做掉的部分 ---")
+    touched = False
+    names = list(FW_NV_SERVICES) if nv_running is None else list(nv_running)
+    pending = [s for s in names if _service_state(s) not in ("", "4")]
+    if not pending:
+        print("  容器服务：没有需要拉回的")
+    elif not is_admin():
+        print(f"  X 容器服务停着（{'、'.join(pending)}），拉回它们需要管理员。")
+        print("    以管理员身份重跑 --hybrid（或界面上点「混合模式」）。")
+        return False
+    else:
+        print(f"  容器服务：拉回 {'、'.join(pending)}")
+        _fw_restore_services(pending)
+        touched = True
+    # 该拉的都拉回来了才算数。名单之外停着的（发令前就不在跑的）是本来就没在跑：不挡
+    # 账本归位，如实点名
+    now = {s: _service_state(s) for s in FW_NV_SERVICES}
+    still_stopped = [s for s in pending if now[s] not in ("", "4")]
+    untouched = [s for s in stopped_nv_services(now) if s not in pending]
+    if untouched:
+        print(f"  另有容器服务本来就不在运行（{'、'.join(untouched)}），这次没动它们。")
+
+    ledger: int | None = None
+    chan, cur = "", ""
+    try:
+        chan, cur = _read_igpu_ledger()
+        if chan == "ok":
+            ledger = resolve_igpu_status(cur)
+    except OSError as e:
+        chan = f"通道异常 {e}"
+    if ledger is None:
+        why = (cur or "控制中心没有回报这个字段") if chan == "ok" else chan
+        print(f"  X 省电账本读不到（{why}）：它可能已经翻过，没法确认也没法归位。")
+    elif ledger == 0:
+        if still_stopped:
+            print("  X 省电账本记着开启，但这次被停的容器服务还没拉回来："
+                  "这个形态下发归位命令没有实测过，不发。")
+        else:
+            print("  省电账本记着开启（独显却在线）：发 IGPU_ONLY_CONNECT_RB_OFF 归位…")
+            status, after, ok = "", "", False
+            try:
+                status, _ev = gcu_mqtt_command(GCU_ECO_OFF_CMD, listen_secs=4.0,
+                                               stop_keys=IGPU_STATUS_KEYS)
+                if status == "ok":
+                    ok, after = wait_igpu_status("IGPU_ONLY_CONNECT_RB_OFF")
+            except OSError as e:
+                status = f"通道异常 {e}"
+            touched = True
+            if ok:
+                print(f"  ✓ 省电账本已归位（{after}）。")
+                ledger = 1
+            elif status != "ok":
+                print(f"  X 归位命令发不出去（{status}）。")
+            else:
+                print(f"  X 账本没有翻回（当前: {after or '无回报'}）。")
+    else:
+        print("  省电账本没记着开启，不用动。")
+
+    if ledger is not None and ledger != 0 and not still_stopped:
+        if touched:
+            print("\n✓ 控制中心留下的改动已撤回：独显在线、账本没记省电、这次被停的容器服务都在运行。")
+        else:
+            print("\n✓ 控制中心没留下改动，不需要撤回。")
+        return True
+    print("\nX 没能完全退回混合模式，见上。")
+    if still_stopped or ledger == 0:
+        print("  手工复原（需要管理员）：先启动停着的 NVIDIA 容器服务，"
+              "再让控制中心把省电账本归位（IGPU_ONLY_CONNECT_RB_OFF）。")
+    return False
 
 
 def collect_gpu_holders(counters: GpuCounters, adapters_meta: list[Adapter]) \
@@ -3059,10 +3538,20 @@ def cmd_hybrid() -> int:
     协议不同（省电态走 MQTT 让独显重新上线：30/50 系无需重启；40 系无热切换
     词汇、重启才兑现，落入待重启时给重启二选；直连态走 MUX 切换、重启生效），
     但用户只关心目的地：
-    hybrid → 无事可做；igpu_only → 复用 cmd_eco_off；
+    hybrid → 完整则无事可做；igpu_only → 复用 cmd_eco_off；
     dgpu_direct / direct_pending → 复用 cmd_direct_off；
     pnp_disabled / unknown → 拒绝（先恢复干净混合态再操作）。
+    独显由固件通道下线时（事务标记阶段 removed）→ 复用 cmd_fw_restore：独显已被固件
+    弹出，控制中心不记这个状态（账目仍是混合），那条路靠不住。
+    混合模式不完整时（省电只做了一半：省电账本记着开启、或有 NVIDIA 容器服务停着，
+    见 hybrid_defects）不报无事可做——撤掉那半截才叫回到混合（_revert_partial_eco_on）。
     """
+    marker = fw_marker_read()
+    if marker and marker.get("stage") == "removed":
+        # 独显是固件通道弹出的：控制中心不记这个状态，账目仍是混合——
+        # 按事务标记还原（按钮即执行，不再确认；与下面 igpu_only → cmd_eco_off 同口径）
+        print("=== 回混合模式：独显由固件通道下线 → 按事务标记还原 ===")
+        return cmd_fw_restore(auto_yes=True)
     st = read_display_mode_state()
     enrich_with_gcu_status(st)
     if st.mode == "igpu_only":
@@ -3076,13 +3565,1008 @@ def cmd_hybrid() -> int:
         print("=== 回混合模式：直连/待重启 → 混合（MUX 切换，重启生效）===")
         return cmd_direct_off()
     print("=== 回混合模式 ===")
-    print_mode_state(st)
     if st.mode == "hybrid":
-        print("\n已在混合模式（独显在线、内屏由核显驱动），无需切换。")
-        return 0
+        enrich_with_nv_services(st)
+        broken = hybrid_intact_reason(st)
+        if not broken:
+            print_mode_state(st)
+            print("\n已在混合模式（独显在线、内屏由核显驱动），无需切换。")
+            return 0
+        print(f"独显在线、内屏由核显驱动，但混合模式不完整：{broken}。")
+        print("撤掉上次切省电留下的部分。")
+        ok = _revert_partial_eco_on()
+        if ok:
+            print_mode_state(read_display_mode_state())
+        return 0 if ok else 1
+    print_mode_state(st)
     print(f"\n当前显示模式不干净（{MODE_LABELS.get(st.mode, st.mode)}），无法自动路由。")
     print("  请先恢复到干净的混合模式（设备管理器启用 NVIDIA 设备）后重试。")
     return 1
+
+
+# ---------------------------------------------------------------------------
+# 控制台命令 / 设备节点 / 服务：救回独显与固件通道共用
+# ---------------------------------------------------------------------------
+
+def _run_console(cmd: list[str], timeout: float = 60.0) -> tuple[int, str]:
+    """跑一条控制台命令，返回 (退出码, 输出文本)。
+
+    不弹窗：GUI exe / pythonw 没有控制台可继承，裸起控制台程序会闪黑框。
+    输出按系统代码页解码；超时与找不到命令都如实返回，不抛。
+    """
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        return -1, "命令超时"
+    except OSError as e:
+        return -1, str(e)
+    return r.returncode, (r.stdout + r.stderr).decode("gbk", "replace").strip()
+
+
+def _pnputil(*args: str) -> tuple[bool, str]:
+    """pnputil 调用，返回 (退出码为 0?, 输出文本)。实例 ID 含 &，走列表参数不经 shell。"""
+    rc, text = _run_console(["pnputil", *args], timeout=90)
+    return rc == 0, text
+
+
+def _locate_devinst(instance_id: str, phantom: bool = False) -> int | None:
+    """设备节点句柄（devinst）；节点不在场时 phantom=True 仍能定位到幻影节点。"""
+    cfg = _load_cfgmgr32()
+    devinst = wintypes.DWORD(0)
+    if cfg.CM_Locate_DevNodeW(ctypes.byref(devinst), instance_id, 1 if phantom else 0) == 0:
+        return devinst.value
+    return None
+
+
+def parent_instance_id(instance_id: str) -> str | None:
+    """父节点的实例 ID：独显 → 它所在的根端口（桥）。取不到返回 None。"""
+    cfg = _load_cfgmgr32()
+    cfg.CM_Get_Parent.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.DWORD, wintypes.ULONG]
+    cfg.CM_Get_Parent.restype = wintypes.DWORD
+    cfg.CM_Get_Device_IDW.argtypes = [wintypes.DWORD, wintypes.LPWSTR, wintypes.ULONG, wintypes.ULONG]
+    cfg.CM_Get_Device_IDW.restype = wintypes.DWORD
+    devinst = _locate_devinst(instance_id)
+    if devinst is None:
+        devinst = _locate_devinst(instance_id, phantom=True)
+    if devinst is None:
+        return None
+    parent = wintypes.DWORD(0)
+    if cfg.CM_Get_Parent(ctypes.byref(parent), devinst, 0) != 0:
+        return None
+    buf = ctypes.create_unicode_buffer(512)
+    if cfg.CM_Get_Device_IDW(parent.value, buf, 512, 0) != 0:
+        return None
+    return buf.value
+
+
+def _online_dgpu() -> tuple[str, str] | None:
+    """第一个在场且状态正常的 NVIDIA 显示设备 (实例 ID, 状态)；没有返回 None。"""
+    for inst, state in nvidia_pnp_states():
+        if state == "online":
+            return inst, state
+    return None
+
+
+_CM_POWER_NAMES = {1: "D0", 2: "D1", 3: "D2", 4: "D3"}
+
+
+def device_power_state(instance_id: str) -> str:
+    """设备最近的电源状态（CM_POWER_DATA，只读、不唤醒设备）：D0 / D1 / D2 / D3。
+
+    独显空闲时回 D3、被用到时回 D0；分不清 D3hot 与 D3cold（要看桥的电源资源）。
+    读不到给空串。
+    """
+    cfg = _load_cfgmgr32()
+    cfg.CM_Get_DevNode_Registry_PropertyW.argtypes = [
+        wintypes.DWORD, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG), ctypes.c_void_p,
+        ctypes.POINTER(wintypes.ULONG), wintypes.ULONG]
+    cfg.CM_Get_DevNode_Registry_PropertyW.restype = wintypes.DWORD
+    devinst = _locate_devinst(instance_id)
+    if devinst is None:
+        return ""
+    dtype, size = wintypes.ULONG(0), wintypes.ULONG(0)
+    rc = cfg.CM_Get_DevNode_Registry_PropertyW(devinst, 31, ctypes.byref(dtype), None,
+                                               ctypes.byref(size), 0)  # 31 = 电源数据
+    if rc not in (0, 0x1A) or size.value < 8:
+        return ""
+    buf = ctypes.create_string_buffer(size.value)
+    rc = cfg.CM_Get_DevNode_Registry_PropertyW(devinst, 31, ctypes.byref(dtype), buf,
+                                               ctypes.byref(size), 0)
+    if rc != 0:
+        return ""
+    return _CM_POWER_NAMES.get(struct.unpack_from("<I", buf.raw, 4)[0], "")
+
+
+_SC_STATE_RE = re.compile(r"STATE\s*:\s*(\d)")
+
+
+def _service_state(name: str) -> str:
+    """服务状态码（sc query 的 STATE：1 停止 / 4 运行）；服务不存在给空串。"""
+    _rc, text = _run_console(["sc", "query", name], timeout=15)
+    m = _SC_STATE_RE.search(text)
+    return m[1] if m else ""
+
+
+def _set_service(name: str, running: bool) -> bool:
+    """启停服务并等到目标状态（≤20s）。本来就在目标状态算成功。"""
+    want = "4" if running else "1"
+    if _service_state(name) == want:
+        return True
+    _run_console(["sc", "start" if running else "stop", name], timeout=30)
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if _service_state(name) == want:
+            return True
+        time.sleep(1.0)
+    return _service_state(name) == want
+
+
+def _nvidia_smi_path() -> str:
+    for p in (os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "nvidia-smi.exe"),
+              r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe"):
+        if os.path.isfile(p):
+            return p
+    return shutil.which("nvidia-smi") or ""
+
+
+def smi_alive() -> bool:
+    """nvidia-smi -L 退出码为 0 = 驱动在线。
+
+    独显还在线时每次查询都会把它叫醒，所以只在设备已从总线消失后才拿它当判据。
+    """
+    smi = _nvidia_smi_path()
+    if not smi:
+        return False
+    rc, _text = _run_console([smi, "-L"], timeout=20)
+    return rc == 0
+
+
+def _fw_running_services(snapshot: dict) -> list[str]:
+    """快照里运行中的服务名单 = 这次会被停掉的那几个。还原时只恢复这份名单：
+    本来就没在跑的服务（没装、或用户自己停的）不碰。"""
+    return [s for s, v in snapshot.items() if v == "4"]
+
+
+def _fw_restore_services(names) -> bool:
+    """把停掉的服务拉回来；全部回到运行中才算成功（失败的那个如实点名）。"""
+    ok = True
+    for svc in names or ():
+        if _set_service(svc, True):
+            print(f"  ✓ 已重新启动 {svc}")
+        else:
+            print(f"  ✗ 启动不了 {svc}")
+            ok = False
+    return ok
+
+
+def _sleep_with_progress(seconds: float, what: str) -> None:
+    """分段睡，每 ≤10s 报一次剩余：日志里留新鲜数字，不出现长时间空白。"""
+    end = time.monotonic() + seconds
+    while True:
+        left = end - time.monotonic()
+        if left <= 0:
+            return
+        print(f"  … {what}（还剩 {left:.0f}s）", flush=True)
+        time.sleep(min(10.0, left))
+
+
+# ---------------------------------------------------------------------------
+# 固件事务标记：先写标记再做动作，中途崩溃下次按标记逐项还原
+# ---------------------------------------------------------------------------
+# 下线命令发出后独显就离场了，NVIDIA 容器服务还停着。发令之后进程被杀 / 蓝屏 / 断电，
+# 下次得知道这是一次没做完的事务、哪些服务是这次停掉的。所以每一步动手前先把意图落盘，
+# --fw restore / --fw repair 按标记逐项还原。
+# 标记同时记着最后一次固件命令的时刻——见 FW_QUIET_SECONDS。
+
+FW_MARKER_VERSION = 1
+# 独显断电后的窗口期里读 EC / 固件有前科（2026-10 实测：AML 死锁约 3 分钟、
+# ACPI 蓝屏 0xA5，崩溃的都是并行读，裸停用本身没崩过）。窗口内一切判据只看
+# 设备节点与图形栈；满 60s 之后才允许单次读固件状态位。
+FW_QUIET_SECONDS = 60.0
+
+
+def fw_marker_path() -> str:
+    return os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"),
+                        "GpuModeSwitcher", "fw_switch.pending")
+
+
+def fw_marker_read() -> dict | None:
+    """读未完成事务标记；没有或已损坏返回 None。"""
+    try:
+        with open(fw_marker_path(), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def fw_marker_write(stage: str, **fields) -> None:
+    """落盘事务标记（原子写）。stage 是当前进行到的阶段名。"""
+    path = fw_marker_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    cur = fw_marker_read() or {}
+    cur.update(fields)
+    cur.update(stage=stage, version=FW_MARKER_VERSION,
+               host=os.environ.get("COMPUTERNAME", ""),
+               started_at=cur.get("started_at") or time.strftime("%Y-%m-%d %H:%M:%S"),
+               updated_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cur, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def fw_marker_clear() -> None:
+    try:
+        os.remove(fw_marker_path())
+    except OSError:
+        pass
+
+
+def fw_quiet_remaining() -> float:
+    """距断电静默窗口结束还剩几秒（0 = 不在窗口内）。跨进程：窗口记在事务标记里。"""
+    marker = fw_marker_read()
+    if not marker:
+        return 0.0
+    try:
+        left = float(marker.get("quiet_until") or 0) - time.time()
+    except (TypeError, ValueError):
+        return 0.0
+    # 写入时最多只留 FW_QUIET_SECONDS + 30 的余量；超出的是损坏 / 被改过的标记，
+    # 不认（否则一个坏标记就能把固件入口永久锁死）
+    return left if 0.0 < left <= FW_QUIET_SECONDS + 30 else 0.0
+
+
+def fw_wait_quiet(what: str = "等静默窗口结束") -> float:
+    """把断电静默窗口等满再返回（一共等了几秒；不在窗口内直接返回 0）。
+
+    等满的判据是窗口本身（fw_quiet_remaining() 归零），不是「睡够某个秒数」：
+    睡眠按单调时钟计，窗口按墙钟判，睡醒时墙钟可能还差零点几秒到点，紧接着的
+    固件调用就被窗口拦下（2026-12-04 实弹：下线成功后的收尾复核栽在这里）。
+    所以睡完再读一次窗口，没归零就接着等。累计等了远超窗口长度还没归零（时钟被
+    往回拨之类）就不再死等，如实返回，由调用方决定怎么收尾。
+    """
+    waited = 0.0
+    while True:
+        left = fw_quiet_remaining()
+        if left <= 0:
+            return waited
+        _sleep_with_progress(left, what)
+        waited += left
+        if waited > FW_QUIET_SECONDS + 30:
+            return waited
+
+
+# ---------------------------------------------------------------------------
+# 固件通道：直调 ACPI WMI，不经控制中心
+# ---------------------------------------------------------------------------
+# 固件入口是 AMW0 的 WMBC（PNP0C14 WMI 设备）：先 methodId=3 选中 0x0300 命令组，
+# 再 methodId=4 带 8 字节参数（byte0 = 子命令，dword@4 = 0x0300）。子命令：
+#   0 = 独显重新上线   1 = 独显下线   2 = 查询（0x55 已断电 / 0xAA 在线）   3 = 是否支持（0x55 支持）
+# 实例回退链 1_0 → 1_1：先走本机实测通的那个，打不开换下一个。
+
+FW_GUID = "ABBC0F6F-8EA1-11D1-00A0-C90629100000"
+FW_INSTANCES = (r"ACPI\PNP0C14\1_0", r"ACPI\PNP0C14\1_1")
+FW_SA_IGPS_OFF, FW_SA_IGPS_ON, FW_SA_DGPS, FW_SA_SUPPORT = 0, 1, 2, 3
+FW_TRUE, FW_FALSE = 0x55, 0xAA
+FW_LAST_INSTANCE = ""      # 最近一次调通的实例（诊断展示用）
+# NVIDIA 容器服务：官方切换时控制中心联动的就是前两个；后两个部分驱动版本才有
+FW_NV_SERVICES = ("NVDisplay.ContainerLocalSystem", "NVContainerLocalSystem",
+                  "NVDisplay.ContainerUser", "NVContainerUser")
+# 退出码：语义分开，方便脚本化与排障
+FW_EXIT_OK, FW_EXIT_ERROR, FW_EXIT_REFUSED, FW_EXIT_UNCONFIRMED, FW_EXIT_UNVERIFIED, FW_EXIT_ADMIN = \
+    0, 1, 2, 3, 4, 5
+
+
+class FirmwareQuietWindow(RuntimeError):
+    """断电静默窗口内：不读固件。"""
+
+    def __init__(self, remaining: float):
+        super().__init__(f"断电静默窗口内（还剩 {remaining:.0f}s），不读固件")
+        self.remaining = remaining
+
+
+_wmi = None
+
+
+def _load_wmi():
+    """wmi.dll 惰性单例（同 _load_pdh 的模式）。"""
+    global _wmi
+    if _wmi is None:
+        lib = ctypes.WinDLL("wmi.dll")
+        lib.WmiOpenBlock.argtypes = [ctypes.c_void_p, wintypes.ULONG,
+                                     ctypes.POINTER(wintypes.HANDLE)]
+        lib.WmiOpenBlock.restype = ctypes.c_long
+        lib.WmiExecuteMethodW.argtypes = [wintypes.HANDLE, wintypes.LPCWSTR, wintypes.ULONG,
+                                          wintypes.ULONG, ctypes.c_void_p,
+                                          ctypes.POINTER(wintypes.ULONG), ctypes.c_void_p]
+        lib.WmiExecuteMethodW.restype = ctypes.c_long
+        lib.WmiCloseBlock.argtypes = [wintypes.HANDLE]
+        lib.WmiCloseBlock.restype = ctypes.c_long
+        _wmi = lib
+    return _wmi
+
+
+def _guid_bytes(s: str) -> bytes:
+    h = s.replace("-", "")
+    return (struct.pack("<IHH", int(h[0:8], 16), int(h[8:12], 16), int(h[12:16], 16))
+            + bytes.fromhex(h[16:32]))
+
+
+def fw_call(sa00: int, initiate: bool = False) -> int:
+    """向固件入口发一条命令，返回固件给的 1 字节结果。
+
+    静默窗口内抛 FirmwareQuietWindow；入口打不开 / 全部实例不通抛 OSError
+    （读 root\\WMI 通常要管理员）。
+
+    initiate=True 只给「发起下线事务」的那一条命令（子命令 1）用：发令前先把窗口落盘
+    是崩溃保护，这一次调用自己不受它限制。进到发令那一步的前提是前置判定已确认没有
+    别人的事务标记，越过的只会是自己刚立的窗口。别的子命令带 initiate 直接拒绝：
+    窗口内不能借它去读固件。
+    """
+    global FW_LAST_INSTANCE
+    if initiate and sa00 != FW_SA_IGPS_ON:
+        raise ValueError("initiate 只用于发起下线事务的那一条命令")
+    left = 0.0 if initiate else fw_quiet_remaining()
+    if left > 0:
+        raise FirmwareQuietWindow(left)
+    w = _load_wmi()
+    guid = ctypes.create_string_buffer(_guid_bytes(FW_GUID), 16)
+    handle = wintypes.HANDLE()
+    st = w.WmiOpenBlock(ctypes.byref(guid), 0x10, ctypes.byref(handle)) & 0xFFFFFFFF
+    if st != 0:
+        raise OSError(f"WmiOpenBlock 失败 0x{st:08X}")
+    errors: list[str] = []
+    try:
+        for iname in FW_INSTANCES:
+            out, size = ctypes.create_string_buffer(256), wintypes.ULONG(256)
+            st3 = w.WmiExecuteMethodW(handle, iname, 3, 8, struct.pack("<Q", 0x0300),
+                                      ctypes.byref(size), out) & 0xFFFFFFFF
+            st4 = -1
+            if st3 == 0:
+                payload = struct.pack("<BBBB I", sa00, 0, 0, 0, 0x0300)
+                st4 = w.WmiExecuteMethodW(handle, iname, 4, 8, payload,
+                                          ctypes.byref(size), out) & 0xFFFFFFFF
+            if st3 == 0 and st4 == 0 and size.value >= 1:
+                FW_LAST_INSTANCE = iname
+                return out.raw[0]
+            errors.append(f"{iname}: methodId3=0x{st3:08X} methodId4=0x{st4:08X} out={size.value}B")
+    finally:
+        w.WmiCloseBlock(handle)
+    raise OSError("; ".join(errors))
+
+
+def fw_preflight() -> dict:
+    """把「能不能把独显下线」的判据一次读全（只读）。体检 / 空跑 / 实跑共用。"""
+    info: dict = {"admin": is_admin(), "support": None, "support_err": "",
+                  "state": None, "state_err": ""}
+    for key, sa in (("support", FW_SA_SUPPORT), ("state", FW_SA_DGPS)):
+        try:
+            info[key] = fw_call(sa)
+        except (FirmwareQuietWindow, OSError) as e:
+            info[key + "_err"] = str(e)
+    st = read_display_mode_state()
+    enrich_with_nvram(st)
+    enrich_with_gcu_status(st)
+    info.update(st=st, panel=st.panel, mode=st.mode)
+    found = _online_dgpu()
+    info["dgpu_id"], info["dgpu_state"] = found if found else ("", "")
+    info["dgpu_power"] = device_power_state(info["dgpu_id"]) if info["dgpu_id"] else ""
+    info["bridge_id"] = parent_instance_id(info["dgpu_id"]) if info["dgpu_id"] else ""
+    info["bridge_state"] = _devnode_state(info["bridge_id"]) if info["bridge_id"] else ""
+    info["marker"] = fw_marker_read()
+    info["nv_services"] = enrich_with_nv_services(st)
+    return info
+
+
+MODE_SHORT = {"hybrid": "混合", "dgpu_direct": "独显直连", "igpu_only": "仅核显",
+              "unknown": "未知取值"}   # 徽章等窄空间用的模式短名（GUI 同用）
+
+
+def fw_state_text(state: int | None, dgpu_present: bool) -> str:
+    """固件状态位（桥电源资源自报）结合设备实况的解读。
+
+    状态位 = 0x55 表示桥的电源资源自报已断，但独显空闲自动断电时也是这个值
+    （2026-12-03 本机实测：驱动 621.24 下独显空闲 2 秒即回 D3）——单看它分不清
+    「空闲断电、可唤醒」和「已从系统下线」，必须结合设备是否在场。
+    """
+    if state is None:
+        return "读不到"
+    if state == FW_TRUE:
+        return ("桥电源资源自报已断，设备也不在场——独显已下线" if not dgpu_present
+                else "桥电源资源自报已断——独显空闲断电中，可被唤醒（不是已下线）")
+    if state == FW_FALSE:
+        return ("设备不在场但桥仍报带电——异常组合" if not dgpu_present
+                else "桥电源资源带电——独显正在工作")
+    return "未知取值"
+
+
+def fw_decide(info: dict) -> tuple[bool, str, list[str]]:
+    """前置判定 → (可执行?, 结论, 提示)。拒绝顺序从「会出事」排到「做不了」。
+
+    实况以设备与内屏路由为准；固件状态位只作展示（见 fw_state_text）。
+    """
+    st: DisplayModeState = info["st"]
+    no_hint: list[str] = []
+    if st.mode == "igpu_only":
+        return False, "独显已下线，无需再切", no_hint
+    marker = info["marker"]
+    if marker:
+        if marker.get("stage") == "removed":
+            # 走到这里说明独显此刻在场（否则上面 igpu_only 已拦）：下线事务没收尾
+            return False, (f"上次固件通道的下线事务还没收尾（{marker.get('started_at')}），"
+                           "独显此刻在场"), ["先用 --fw restore / --fw repair 收尾"]
+        return False, (f"有未完成的固件通道事务（阶段 {marker.get('stage')}，"
+                       f"{marker.get('started_at')}）"), ["先用 --fw repair 把上次的事务还原干净"]
+    if st.mode == "dgpu_direct":
+        return False, "内屏正由独显驱动（独显直连）：下线独显会黑屏，拒绝", ["先切到混合模式（要重启）再来"]
+    if st.mode == "direct_pending":
+        return False, "挂着待重启的直连切换指令：此刻下线独显，重启后会落空", ["先重启（或撤回直连指令）再来"]
+    if st.panel != "integrated":
+        return False, "内屏路由不可判定，不赌（万一是直连，下线独显会黑屏）", [
+            "拔掉外接屏后重试"]
+    if st.mode != "hybrid":
+        return False, f"当前显示模式不干净（{MODE_LABELS.get(st.mode, st.mode)}）", [
+            "先恢复到干净的混合模式再来"]
+    if info["support_err"]:
+        return False, f"读不到命令组应答：{info['support_err']}", (
+            [] if info["admin"] else ["读固件入口需要管理员：以管理员身份运行"])
+    if info["support"] != FW_TRUE:
+        return False, (f"命令组应答不是预期的 0x55（读到 0x{info['support']:02X}）："
+                       "固件入口不是已知形态，不往下走"), no_hint
+    if not info["dgpu_id"]:
+        return False, "找不到在线的 NVIDIA 显示设备", no_hint
+    if info["bridge_id"] and info["bridge_state"] not in ("online",):
+        return False, f"独显所在的根端口状态异常（{STATE_LABELS.get(info['bridge_state'], info['bridge_state'])}）", no_hint
+    if st.persistent == "dgpu_direct":
+        return False, "持久设置是独显直连：此刻的混合是临时态，重启后会回到直连", [
+            "先在控制中心切到混合模式并重启"]
+    if st.persistent == "igpu_only":
+        return False, "持久设置已是仅核显：重启后本机就是核显模式，无需运行时切换", no_hint
+    basis = ["内屏路由=核显（显示路径实测）"]
+    if st.persistent:
+        basis.append(f"持久设置={MODE_SHORT.get(st.persistent, st.persistent)}"
+                     f"（UEFI 变量{'实测' if st.persistent_verified else '，该取值未经真机验证'}）")
+    else:
+        basis.append("持久设置=读不到，仅以内屏路由为准")
+    if info["state"] is not None:
+        basis.append(f"固件状态位=0x{info['state']:02X}")
+    return True, "依据：" + "；".join(basis), no_hint
+
+
+def _fw_print_common(info: dict) -> None:
+    """判据部分（体检 / 空跑 / 实跑共用）。"""
+    st: DisplayModeState = info["st"]
+    print(f"权限        : {'管理员' if info['admin'] else '非管理员（固件与设备操作都需要管理员）'}")
+    print(f"固件入口    : {FW_LAST_INSTANCE + '（可用）' if FW_LAST_INSTANCE else '无可用实例'}")
+    v = info["support"]
+    if v is None:
+        print(f"命令组应答  : 读不到（{info['support_err']}）")
+    else:
+        # 固件对这条查询恒回 0x55（AML 无条件返回）：只证明入口活着，不证明支持断电
+        print(f"命令组应答  : 0x{v:02X}（入口活着；固件对这条查询恒回 0x55，不代表支持断电）")
+    v = info["state"]
+    if v is None:
+        print(f"固件状态位  : 读不到（{info['state_err']}）")
+    else:
+        print(f"固件状态位  : 0x{v:02X} —— {fw_state_text(v, bool(info['dgpu_id']))}")
+    panel_label = {"discrete": "独显", "integrated": "核显"}.get(st.panel, "不可判定")
+    print(f"内屏路由    : {panel_label}")
+    print(f"当前模式    : {MODE_LABELS.get(st.mode, st.mode)}")
+    print(f"独显电源状态: {info.get('dgpu_power') or '读不到'}（只读查询，不唤醒）")
+    print(f"持久设置    : {st.persistent_text}")
+    if st.persistent_hint:
+        print(f"              注意：{st.persistent_hint}")
+    if st.gcu_direct_status or st.gcu_igpu_status:
+        print(f"控制中心账目: 直连={st.gcu_direct_status or '—'}  核显省电={st.gcu_igpu_status or '—'}")
+    for label, id_key, state_key in (("独显   ", "dgpu_id", "dgpu_state"),
+                                     ("根端口 ", "bridge_id", "bridge_state")):
+        iid, state = info[id_key], info[state_key]
+        if not iid:
+            print(f"{label}     : 未找到")
+        else:
+            print(f"{label}     : {iid}")
+            print(f"              状态 {STATE_LABELS.get(state, state)}")
+    print(f"NVIDIA 服务 : {nv_services_text(info['nv_services'])}")
+    marker = info["marker"]
+    if not marker:
+        print("事务标记    : 无")
+    elif marker.get("stage") == "removed":
+        print(f"事务标记    : 独显已由固件通道下线（{marker.get('started_at')}）"
+              "——用 --fw restore 恢复")
+    else:
+        print(f"事务标记    : 有未完成事务（阶段 {marker.get('stage')}，"
+              f"{marker.get('started_at')}）——用 --fw repair 还原")
+
+
+def print_fw_probe(counters: GpuCounters | None, adapters_meta: list[Adapter] | None,
+                   full: bool) -> int:
+    """--fw status（判据）/ --fw probe（再加驱动与占用）。只读，不做任何写入。"""
+    print(f"=== 固件通道 · {'只读体检' if full else '状态'}（不做任何写入）===")
+    info = fw_preflight()
+    _fw_print_common(info)
+    own = counters is None
+    if own:
+        try:
+            counters = GpuCounters()
+        except OSError as e:
+            print(f"X 计数器打开失败，占用清点跳过：{e}")
+            counters = None
+    try:
+        if adapters_meta is None:
+            try:
+                adapters_meta = enumerate_adapters()
+            except OSError:
+                adapters_meta = []
+        if full:
+            print(f"nvidia-smi  : {'可用（驱动在线）' if smi_alive() else '失联 / 未找到'}"
+                  "（此查询会把独显短暂唤醒）")
+        if counters is not None:
+            candidates, _skipped, drv_holders, stale = collect_gpu_holders(counters, adapters_meta)
+            if stale:
+                print(f"（已过滤陈旧计数器实例 {stale} 个：进程已退出）")
+            names = sorted({proc_name(r["image"]) for r in candidates}
+                           | {name for _pid, name, _mods in drv_holders})
+            print(f"独显占用    : 用户软件 {len(names)} 个"
+                  f"（图形上下文 {len(candidates)} + 驱动层 {len(drv_holders)}）"
+                  + ("" if names else "——清场无事可做"))
+            for n in names:
+                print(f"              {n}")
+    finally:
+        if own and counters is not None:
+            counters.close()
+    ok, verdict, hints = fw_decide(info)
+    print(f"可执行性    : {'可以' if ok else '不可'} —— {verdict}")
+    for h in hints:
+        print(f"              提示：{h}")
+    return FW_EXIT_OK
+
+
+def _fw_clean(counters: GpuCounters, adapters_meta: list[Adapter]) -> list[str]:
+    """结束占用独显的用户软件（图形上下文持有者 + 驱动层持有者），系统组件不动。
+
+    返回清场后仍在场的用户软件名单（空 = 清干净）。守护 / 自启拉回的软件会出现在
+    名单里——腾不空就由调用方中止，不硬着头皮往下走。
+    """
+    candidates, skipped, drv_holders, _stale = collect_gpu_holders(counters, adapters_meta)
+    if candidates:
+        print_eco_rows(candidates, f"图形上下文持有（{len(candidates)} 个，结束）")
+    if drv_holders:
+        print(f"驱动层持有（{len(drv_holders)} 个，结束）：")
+        for pid, name, mods in drv_holders:
+            print(f"  pid {pid:<7} {name}  [{', '.join(sorted(mods))}]")
+    if skipped:
+        print_eco_rows(skipped, f"系统/服务组件（{len(skipped)} 个，不动）")
+    names = sorted({proc_name(r["image"]) for r in candidates}
+                   | {name for _pid, name, _mods in drv_holders})
+    if not names:
+        print("  独显无用户软件持有，无需结束。")
+        return []
+    print(f"\n--- 结束占用（taskkill /F /T /IM，共 {len(names)} 个进程名）---")
+    for name in names:
+        ok, msg = kill_by_name(name)
+        print(f"  {'✓' if ok else '✗'} {name}" + ("" if ok else f" —— {msg[:120]}"))
+    time.sleep(2.0)  # 给图形上下文销毁、计数器实例消失留时间
+    c2, _s2, drv2, _st2 = collect_gpu_holders(counters, adapters_meta)
+    return sorted({proc_name(r["image"]) for r in c2} | {name for _pid, name, _m in drv2})
+
+
+# IGPS 的返回值就是固件里的 IGPU 变量（AML 实录）：下线时弹出成功回 1、等到超时回 2、
+# 桥仍带电时走「仍带电」分支回 0xAA（那一次没有走弹出流程，只让根端口进了一次 D3）；
+# 上线时带电回 0xAA、断电态回 0。
+_FW_IGPS_RET = {0x55: "固件报已断电", 0xAA: "固件走了「仍带电」分支：没有走弹出流程",
+                1: "下线流程走完（设备已弹出）", 2: "下线流程等到超时（弹出未获系统确认）",
+                0: "固件报已上线"}
+
+
+def _fw_wait_gone(timeout_sec: float) -> tuple[bool, str]:
+    """等独显离场：设备节点从总线消失 + 图形栈枚举不到 + nvidia-smi 失联。
+
+    「停用但仍在总线」不算离场。先只看设备节点（注册表 + 配置管理器，碰不到设备
+    电源）；节点没断之前不碰图形栈、不调 nvidia-smi——这类查询会把独显叫醒，
+    把断电现场搅乱。节点断了之后才拿后两项收尾。全程不读 EC / 固件。
+    """
+    print(f"  （静默窗口 {FW_QUIET_SECONDS:.0f}s 内只看设备与图形栈，不读 EC / 固件）")
+    deadline = time.monotonic() + timeout_sec
+    while True:
+        states = nvidia_pnp_states()
+        pnp_gone = bool(states) and all(s in ("disconnected", "absent") for _i, s in states)
+        dxgi_gone = smi_gone = False
+        if pnp_gone:
+            try:
+                dxgi_gone = not [a for a in enumerate_adapters()
+                                 if a.vendor_id == VENDOR_NVIDIA and not a.software]
+            except OSError:
+                dxgi_gone = False
+            smi_gone = not smi_alive()
+            if dxgi_gone and smi_gone:
+                return True, "设备已从总线消失 + 图形栈不可见 + nvidia-smi 失联"
+        if time.monotonic() >= deadline:
+            shown = "/".join(sorted({STATE_LABELS.get(s, s).split("（")[0] for _i, s in states})) or "无节点"
+            if not pnp_gone:
+                return False, f"设备={shown}（仍在总线）；图形栈与 nvidia-smi 未测（设备在场时不碰，免得把它叫醒）"
+            return False, (f"设备={shown}；图形栈={'不可见' if dxgi_gone else '可见'}；"
+                           f"nvidia-smi={'失联' if smi_gone else '在线'}")
+        print(f"  … 等待独显离场（还剩 {deadline - time.monotonic():.0f}s）", flush=True)
+        time.sleep(2.0)
+
+
+def cmd_fw_remove(dry_run: bool = False, auto_yes: bool = False,
+                  timeout_sec: float = 120.0, verify_recheck: bool = True,
+                  counters: GpuCounters | None = None,
+                  adapters_meta: list[Adapter] | None = None) -> int:
+    """固件通道 · 独显下线：清场 → 停 NVIDIA 服务 → 等空闲断电 → 固件下线命令。
+
+    入口有三个：--fw remove；核显省电编排改道（控制中心不可用，或设置里勾了
+    固件直调，见 eco_route）；界面上点「核显省电」落到上面那条。
+    全程不停用设备。2026-12-04 实弹：停用独显、再停用根端口之后固件仍判桥带电，
+    下线命令不走弹出流程，设备只是从系统里消失，电没断。下线命令只在桥电源资源
+    已断时才弹出设备，所以先等独显自己回落到空闲断电。
+    验证不过不自动恢复（现场保留，事务标记留着给 --fw restore / --fw repair）。
+    """
+    print("=== 固件通道 · 独显下线 ===")
+    if dry_run:
+        print("空跑：只打印判定与计划，不发命令、不动设备")
+    info = fw_preflight()
+    _fw_print_common(info)
+    ok, verdict, hints = fw_decide(info)
+    print(f"可执行性    : {'可以' if ok else '不可'} —— {verdict}")
+    for h in hints:
+        print(f"              提示：{h}")
+    if not ok:
+        if not dry_run:
+            return FW_EXIT_REFUSED
+        print("（判定未通过：实跑会在这里拒绝，下面只是预览计划）")
+
+    own = counters is None
+    if own:
+        try:
+            counters = GpuCounters()
+        except OSError as e:
+            print(f"\nX 计数器打开失败，无法清场：{e}")
+            return FW_EXIT_ERROR
+    try:
+        if adapters_meta is None:
+            try:
+                adapters_meta = enumerate_adapters()
+            except OSError:
+                adapters_meta = []
+        if dry_run:
+            candidates, skipped, drv_holders, _stale = collect_gpu_holders(counters, adapters_meta)
+            print("\n--- 将被结束的占用软件 ---")
+            print_eco_rows(candidates, f"图形上下文持有（{len(candidates)} 个）")
+            for pid, name, mods in drv_holders:
+                print(f"  pid {pid:<7} {name}  [{', '.join(sorted(mods))}]")
+            print_eco_rows(skipped, f"系统/服务组件（{len(skipped)} 个，不动）")
+            print("\n--- 将被停止的 NVIDIA 服务 ---")
+            for svc, v in info["nv_services"].items():
+                if v == "4":
+                    print(f"  {svc}")
+            print("\n计划步骤：")
+            print("  1) 结束以上占用软件，复查至零持有")
+            print("  2) 停止以上 NVIDIA 服务")
+            print("  3) 等独显回落到空闲断电（固件状态位翻 0x55，≤30s）")
+            print("  4) 固件命令：独显下线")
+            print(f"  5) 验证（≤{timeout_sec:g}s）：设备从总线消失 + 图形栈不可见 + "
+                  "nvidia-smi 失联；不过不自动恢复")
+            print("\n未做任何写入。")
+            return FW_EXIT_OK
+
+        if not auto_yes:
+            choice = ask("\n确认执行「独显下线」？\n"
+                         "  会结束占用独显的软件、停止 NVIDIA 容器服务，然后让独显从总线消失。\n"
+                         "  控制中心不记这个状态，它仍显示混合模式；重启后回到混合模式。\n"
+                         "  独显 30 秒内闲不下来会中止并还原；验证不过不自动恢复。\n"
+                         "  [1] 继续  [回车/其他] 取消")
+            if choice != "1":
+                print("已取消，未做任何改动。")
+                return FW_EXIT_UNCONFIRMED
+
+        dgpu_id = info["dgpu_id"]
+        nv_running = _fw_running_services(info["nv_services"])   # 这次会停掉的，还原只认这份名单
+
+        def _abort_after_services(why: str, code: int = FW_EXIT_REFUSED) -> int:
+            """停服务之后的任何中止：把这次停掉的服务拉回来，再看结果收尾。"""
+            print(f"\n{why}")
+            if _fw_restore_services(nv_running):
+                fw_marker_clear()
+                return code
+            print("  服务没能全部恢复：事务标记保留，用 --fw repair 重试（重启也会恢复）。")
+            return FW_EXIT_ERROR
+
+        fw_marker_write("start", dgpu_id=dgpu_id, nv_running=nv_running,
+                        nv_stopped=False, acpi_on=False, quiet_until=0)
+
+        print("\n--- 清场：结束占用独显的软件 ---")
+        left = _fw_clean(counters, adapters_meta)
+        if left:
+            print(f"\nX 清场后仍有用户软件持有独显（{', '.join(left)}）——腾不空就中止，不强来。")
+            print("  这些软件多半有守护 / 自启拉回，或是某个服务的进程：请在软件内退出、"
+                  "停止它的服务或先禁用自启后重试。")
+            fw_marker_clear()
+            return FW_EXIT_REFUSED
+
+        print("\n--- 停止 NVIDIA 容器服务 ---")
+        fw_marker_write("cleaned", nv_stopped=True)
+        for svc in nv_running:
+            if not _set_service(svc, False):
+                print(f"  ✗ 停不了 {svc}")
+                return _abort_after_services("  NVIDIA 服务停不下来，中止并还原。")
+            print(f"  ✓ 已停止 {svc}")
+        wait_nv_components_gone(20.0)
+
+        # 下线命令只在桥电源资源已断时才走弹出流程；独显带电时固件走带电分支（返回
+        # 0xAA），设备不会离场。清场后等独显自己回落到空闲断电。
+        print("\n--- 等独显回落到空闲断电（固件状态位翻 0x55）---")
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                state = fw_call(FW_SA_DGPS)
+            except OSError as e:
+                state = None
+                print(f"  固件状态位读不到：{e}")
+            if state == FW_TRUE:
+                print("  ✓ 桥电源资源已自报断电")
+                break
+            if time.monotonic() >= deadline:
+                shown = "?" if state is None else f"0x{state:02X}"
+                return _abort_after_services(
+                    f"  X 30 秒内独显仍在工作（固件状态位 {shown}），中止并还原。\n"
+                    "  仍有软件在用独显：核对上面的占用清点。")
+            print(f"  … 独显电源状态 {device_power_state(dgpu_id) or '?'}，"
+                  f"固件状态位 {'?' if state is None else f'0x{state:02X}'}"
+                  f"（还剩 {deadline - time.monotonic():.0f}s）", flush=True)
+            time.sleep(2.0)
+
+        print("\n--- 固件命令：独显下线 ---")
+        # 先记意图再发命令：这条命令发出去就可能开始断电，窗口从现在算起——万一发令后
+        # 进程被杀，别的进程也不会在断电窗口里读固件。这一次调用自己不受窗口限制
+        # （initiate=True），否则被刚立的窗口挡住，命令永远发不出去（2026-12-04 实弹）
+        fw_marker_write("nv_stopped", acpi_on=True, quiet_until=time.time() + FW_QUIET_SECONDS + 30)
+        try:
+            ret = fw_call(FW_SA_IGPS_ON, initiate=True)
+            print(f"  ✓ 已发送，固件返回 0x{ret:02X}"
+                  f"（{_FW_IGPS_RET.get(ret, '未知取值')}；是否真离场以下面的设备判据为准）")
+        except OSError as e:
+            # 命令没送达就不算已发：还原时不必多发一条「上线」命令
+            print(f"  ✗ 固件命令发送失败：{e}")
+            fw_marker_write("nv_stopped", acpi_on=False, igps_error=str(e), quiet_until=0)
+            return _abort_after_services("  命令没发出去：把这次停掉的服务拉回来，收尾。",
+                                         FW_EXIT_ERROR)
+        fw_marker_write("acpi_on", igps_return=ret,
+                        quiet_until=time.time() + FW_QUIET_SECONDS)
+
+        print(f"\n--- 验证（≤{timeout_sec:g}s）---")
+        gone, detail = _fw_wait_gone(timeout_sec)
+        print(f"  {detail}")
+        if not gone:
+            print("\nX 验证未通过 —— 不自动恢复，现场保留（事务标记留着）。")
+            print("  需要恢复：--fw restore；或 --fw repair 按事务标记逐项还原。")
+            print("  重启不等于还原：事务标记也不会自己消失。")
+            return FW_EXIT_UNVERIFIED
+        if verify_recheck:
+            fw_wait_quiet()
+            state = None
+            if fw_quiet_remaining() > 0:
+                # 设备判据已经通过，复核只是补充信息：窗口迟迟不结束就不读，不让收尾炸掉
+                print("  静默窗口迟迟不结束：跳过状态位复核（设备判据已通过，结论不变）")
+            else:
+                try:
+                    state = fw_call(FW_SA_DGPS)
+                except OSError as e:
+                    print(f"  固件状态位复核读不到：{e}")
+            if state is not None:
+                print(f"  静默后复核固件状态位：0x{state:02X}"
+                      f"（{'已断电' if state == FW_TRUE else '固件仍报独显在线'}）")
+                if state != FW_TRUE:
+                    print("  设备已离场，但固件没有确认断电——功耗未必下降。")
+        # 标记留着（阶段 removed）：--fw restore / --fw repair 靠它认出「独显是固件通道下线的」，
+        # 按名单恢复服务；还原成功后才清。控制中心不记这个状态（它仍显示混合）。
+        fw_marker_write("removed", acpi_on=True)
+        print("\n✓ 独显已离线：设备从总线消失 + 图形栈不可见 + nvidia-smi 失联。")
+        print("  回到混合：--fw restore，或界面上点「混合模式」。"
+              "控制中心不记这个状态，它仍显示混合。")
+        return FW_EXIT_OK
+    finally:
+        if own:
+            counters.close()
+
+
+def _fw_recover(marker: dict | None, send_firmware: bool, timeout_sec: float = 60.0) -> bool:
+    """把独显拉回来：（固件上线命令）→ 扫描 → 启用不在线的独显 → 启 NVIDIA 服务 → 校验。
+
+    send_firmware：发「独显重新上线」固件命令。独显物理离场时只有它能唤回，
+    设备层操作无能为力。独显本来在线时这条命令的表现没有单独实测过（AML 里两个
+    分支都有动作：桥带电让根端口进 D3，桥断电发两次总线检查），别当成没事发生。
+    marker：按事务标记逐项还原；None 时启用所有不在位的 NVIDIA 显示设备。
+    """
+    marker = marker or {}
+    if send_firmware:
+        fw_wait_quiet()
+        if fw_quiet_remaining() > 0:
+            # 窗口迟迟不结束：不在窗口里发固件命令，也不死等——设备层恢复照做
+            print("静默窗口迟迟不结束：跳过固件上线命令，只做设备层恢复")
+        else:
+            print("固件命令：独显重新上线")
+            try:
+                ret = fw_call(FW_SA_IGPS_OFF)
+                print(f"  ✓ 已发送，固件返回 0x{ret:02X}（{_FW_IGPS_RET.get(ret, '未知取值')}）")
+            except OSError as e:
+                print(f"  ✗ 固件命令发送失败：{e}——继续尝试设备层恢复")
+        time.sleep(2.0)
+    _pnputil("/scan-devices")
+    time.sleep(2.0)
+    targets = [inst for inst, state in nvidia_pnp_states() if state != "online"]
+    for inst in targets:
+        ok, text = _pnputil("/enable-device", inst)
+        print(f"启用独显：{inst}\n  退出码 {'0' if ok else '非 0'}：{text}")
+    _pnputil("/scan-devices")
+    # 服务：按标记里记的名单恢复（这次停掉的那几个）；没有名单（救回独显 / 旧标记）
+    # 时谁不在运行就启谁
+    recorded = marker.get("nv_running")
+    pending = [svc for svc in (recorded if recorded is not None else FW_NV_SERVICES)
+               if _service_state(svc) not in ("", "4")]
+    _fw_restore_services(pending)
+    print(f"校验（≤{timeout_sec:g}s）：设备在线 + 图形栈可见 + nvidia-smi 可用")
+    deadline = time.monotonic() + timeout_sec
+    while True:
+        online = _online_dgpu()
+        try:
+            visible = bool([a for a in enumerate_adapters()
+                            if a.vendor_id == VENDOR_NVIDIA and not a.software])
+        except OSError:
+            visible = False
+        smi_ok = smi_alive() if (online and visible) else False
+        if online and visible and smi_ok:
+            return True
+        if time.monotonic() >= deadline:
+            print(f"  结果：设备{'在线' if online else '不在线'}；"
+                  f"图形栈{'可见' if visible else '不可见'}；nvidia-smi {'可用' if smi_ok else '不可用'}")
+            return False
+        if not (online and visible):
+            _pnputil("/scan-devices")
+        print(f"  … 等待独显上线（还剩 {deadline - time.monotonic():.0f}s）", flush=True)
+        time.sleep(2.0)
+
+
+def cmd_fw_restore(auto_yes: bool = False, timeout_sec: float = 60.0) -> int:
+    """--fw restore：固件通道下线后回到混合（固件上线命令 + 设备层恢复）。"""
+    print("=== 固件通道 · 还原（独显重新上线）===")
+    marker = fw_marker_read()
+    st = read_display_mode_state()
+    print_mode_state(st)
+    if _online_dgpu() and not marker:
+        print("\n独显在线且没有固件通道事务标记，无需还原。")
+        return FW_EXIT_OK
+    if not auto_yes:
+        choice = ask("\n确认还原？会发固件「独显重新上线」命令并启用设备"
+                     "  [1] 继续  [回车/其他] 取消")
+        if choice != "1":
+            print("已取消，未做任何改动。")
+            return FW_EXIT_UNCONFIRMED
+    ok = _fw_recover(marker, send_firmware=True, timeout_sec=timeout_sec)
+    if ok:
+        fw_marker_clear()
+        print("\n✓ 独显已重新上线（设备在线 + 图形栈可见 + nvidia-smi 可用）。")
+        return FW_EXIT_OK
+    print("\nX 独显未完全回来：事务标记保留。重启是最强兜底（设备节点随枚举重建）。")
+    return FW_EXIT_ERROR
+
+
+def cmd_fw_repair(auto_yes: bool = False) -> int:
+    """--fw repair：按事务标记把未完成的固件通道事务逐项还原（幂等）。"""
+    print("=== 固件通道 · 修复（按事务标记还原）===")
+    marker = fw_marker_read()
+    if not marker:
+        print("没有未完成的固件通道事务，无事可做。")
+        return FW_EXIT_OK
+    if marker.get("stage") == "removed":
+        print(f"事务标记：独显已由固件通道下线，开始于 {marker.get('started_at')}，"
+              f"主机 {marker.get('host')}")
+    else:
+        print(f"未完成事务：阶段 {marker.get('stage')}，开始于 {marker.get('started_at')}，"
+              f"主机 {marker.get('host')}")
+    for key, name in (("nv_stopped", "NVIDIA 服务已停"), ("acpi_on", "已发固件下线命令")):
+        if marker.get(key):
+            print(f"  {name}")
+    if marker.get("igps_error"):
+        print(f"  固件下线命令没送达：{marker['igps_error']}")
+    if not auto_yes:
+        choice = ask("\n确认按标记逐项还原？  [1] 继续  [回车/其他] 取消")
+        if choice != "1":
+            print("已取消，现场保持原样。")
+            return FW_EXIT_UNCONFIRMED
+    ok = _fw_recover(marker, send_firmware=bool(marker.get("acpi_on")))
+    if ok:
+        fw_marker_clear()
+        print("\n✓ 事务已还原：独显在线。")
+        return FW_EXIT_OK
+    print("\nX 未完全还原：事务标记保留，可重跑 --fw repair；重启是最强兜底。")
+    return FW_EXIT_ERROR
+
+
+def cmd_gpu_rescue(auto_yes: bool = False, timeout_sec: float = 60.0) -> int:
+    """--rescue：救回独显。不发切换命令、不动固件，只做设备层恢复。
+
+    针对「已切回混合，但独显在设备管理器里不见 / 报错」的情况：扫描 → 启用 →
+    启动 NVIDIA 服务 → 校验。
+    """
+    print("=== 救回独显（扫描 → 启用 → 启动驱动服务 → 校验；不发切换命令、不动固件）===")
+    if fw_marker_read():
+        # 固件通道的事（没做完的、或已下线待恢复的）：独显可能已被固件弹出，纯设备层
+        # 救不回——改走按事务标记还原，那条路会连固件那一步一起做
+        print("检测到固件通道的事务标记：改走「按事务标记还原」（会连固件那一步一起还原）。")
+        return cmd_fw_repair(auto_yes=auto_yes)
+    st = read_display_mode_state()
+    enrich_with_gcu_status(st)
+    print_mode_state(st)
+    if _online_dgpu():
+        print("\n独显在线，无需救回。")
+        return FW_EXIT_OK
+    if st.base_mode == "igpu_only" and resolve_igpu_status(st.gcu_igpu_status) == 0:
+        print("\n当前是核显省电态（控制中心也记着省电开启）：独显断电是它的正常形态。")
+        print("  要回混合请用 --hybrid（控制中心同款命令）。本命令只救「已切回混合但独显没回来」。")
+        return FW_EXIT_ERROR
+    if not auto_yes:
+        choice = ask("\n确认救回独显？只做设备层恢复  [1] 继续  [回车/其他] 取消")
+        if choice != "1":
+            print("已取消，未做任何改动。")
+            return FW_EXIT_UNCONFIRMED
+    ok = _fw_recover(None, send_firmware=False, timeout_sec=timeout_sec)
+    if ok:
+        print("\n✓ 独显已回来（设备在线 + 图形栈可见 + nvidia-smi 可用）。")
+        return FW_EXIT_OK
+    print("\nX 设备层没能把独显拉回来：独显可能不在总线上（物理离场）或驱动启动失败。")
+    print("  重启是最强兜底；反复出现请带上本次日志反馈。")
+    return FW_EXIT_ERROR
+
+
+def _run_logged(prefix: str, fn):
+    """动作统一外壳：输出双写 logs/<prefix>_*.txt，跑完停窗（提权新窗口的输出靠留档）。"""
+    log_path = eco_log_path(prefix)
+    log = _Tee(log_path)
+    sys.stdout = log
+    try:
+        print(f"（本次运行日志: {log_path}）")
+        return fn()
+    finally:
+        sys.stdout = log._out
+        log.close()
+        if sys.stdin and sys.stdin.isatty():
+            try:
+                input("\n按回车关闭窗口…")
+            except EOFError:
+                pass
+
+
+def _relaunch_elevated(params: str) -> bool:
+    """UAC 提权重启自身并带上给定参数（打包后的 exe 重启 exe 自身）。"""
+    if getattr(sys, "frozen", False):
+        full = params
+    else:
+        full = f'"{os.path.abspath(__file__)}" {params}'
+    rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, full, None, 1)
+    return rc > 32
+
+
+def cmd_status() -> int:
+    """--status：当前显示模式与全部凭证（设备 / 内屏路由 / GCU 账本 / 持久设置 / NVIDIA 容器服务
+    / 固件通道事务标记）。只读。"""
+    st = read_display_mode_state()
+    if enrich_with_gcu_status(st) != "ok":
+        print("（GCU 意图回报不可得——离线或通道被占；以下仅本地凭证判定）")
+    enrich_with_nvram(st)
+    enrich_with_nv_services(st)
+    print_mode_state(st)
+    marker = fw_marker_read()
+    if marker and marker.get("stage") == "removed":
+        print(f"  事务标记: 独显已由固件通道下线（{marker.get('started_at')}）"
+              "——用 --fw restore 恢复")
+    elif marker:
+        print(f"  事务标记: 固件通道有未完成事务，阶段 {marker.get('stage')}"
+              f"（{marker.get('started_at')}）——用 --fw repair 还原")
+    return 0
 
 
 def main() -> int:
@@ -3105,6 +4589,8 @@ def main() -> int:
                          "lite = 官方运行时省电（30/40 常规机型：断输出+降刷新率+设备软禁用，"
                          "非整卡断电）；lite off = 关闭运行时省电恢复混合；"
                          "无 MUX 省电档的机型 --eco 自动改走 lite；"
+                         "控制中心不可用（没装 / 后台没在跑）或 settings.json 里 "
+                         "firmware_first 为 true 时，混合态改走固件直道（等同 --fw remove）；"
                          "reconcile = 账外省电态补账（直连直达落下后对齐官方控制台识别，"
                          "幂等，RunOnce 无人值守自动跑）")
     ap.add_argument("--direct", nargs="?", const="on", choices=["on", "off"],
@@ -3128,6 +4614,24 @@ def main() -> int:
     ap.add_argument("--keep", metavar="NAMES",
                     help="eco on 清场豁免名单（逗号分隔进程名，不区分大小写）：其余候选照杀、"
                          "豁免者保留在场，用于实测豁免对象是否挡切换判据（无人值守）")
+    ap.add_argument("--fw", nargs="+", choices=["probe", "status", "remove", "restore", "repair"],
+                    metavar="{probe,status,remove,restore,repair}",
+                    help="固件通道（实验性，真机验证进行中，出错可能蓝屏；直调固件、不经控制中心；"
+                         "写操作需管理员）："
+                         "probe = 只读体检（固件入口/支持位/内屏路由/持久设置/设备/占用/可执行性，"
+                         "会调 nvidia-smi 把独显短暂唤醒）；"
+                         "status = 判据与占用清点（不调 nvidia-smi、不唤醒独显）；"
+                         "remove = 独显下线（清场→停 NVIDIA 服务→等独显空闲断电→"
+                         "固件下线命令，不停用设备；配 --dry-run 空跑看计划）；"
+                         "restore = 独显重新上线；repair = 按事务标记还原未完成的操作。"
+                         "退出码 0 成功 / 1 出错 / 2 前置拒绝 / 3 未确认 / 4 验证未过 / 5 需要管理员")
+    ap.add_argument("--fw-timeout", type=float, default=120.0,
+                    help="--fw remove 的验证上限秒数（默认 120）")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="--fw remove 空跑：只打印判定、将被结束的软件与计划步骤，不发命令不动设备")
+    ap.add_argument("--rescue", action="store_true",
+                    help="救回独显：已切回混合但独显在设备管理器里不见或报错时，"
+                         "扫描→启用→启动 NVIDIA 服务→校验；不发切换命令、不动固件（需管理员）")
     args = ap.parse_args()
     # --eco 值归一化：nargs="*" 支持 "lite off" 双词形式，其余收敛回单值字符串
     if args.eco is not None:
@@ -3155,11 +4659,47 @@ def main() -> int:
         return 0
 
     if args.status:
-        st = read_display_mode_state()
-        if enrich_with_gcu_status(st) != "ok":
-            print("（GCU 意图回报不可得——离线或通道被占；以下仅本地凭证判定）")
-        print_mode_state(st)
-        return 0
+        return cmd_status()
+
+    if args.fw:
+        action = args.fw[0]
+        dry = action == "remove" and args.dry_run
+        if action in ("remove", "restore", "repair") and not dry and not is_admin():
+            params = f"--fw {action} --fw-timeout {args.fw_timeout:g}"
+            if args.yes:
+                params += " --yes"
+            print("设备操作与固件命令需要管理员，提权继续…")
+            if _relaunch_elevated(params):
+                print("已在提权的新窗口继续，本窗口退出；完整输出见软件旁 logs/ 目录"
+                      f"（{os.path.dirname(eco_log_path())}）。")
+                return FW_EXIT_OK
+            print("提权被取消，退出。")
+            return FW_EXIT_ADMIN
+
+        def _dispatch() -> int:
+            if action == "probe":
+                return print_fw_probe(None, adapters_meta, full=True)
+            if action == "status":
+                return print_fw_probe(None, adapters_meta, full=False)
+            if action == "remove":
+                return cmd_fw_remove(dry_run=dry, auto_yes=args.yes,
+                                     timeout_sec=args.fw_timeout)
+            if action == "repair":
+                return cmd_fw_repair(auto_yes=args.yes)
+            return cmd_fw_restore(auto_yes=args.yes)
+
+        return _run_logged(f"fw_{action}" + ("_dryrun" if dry else ""), _dispatch)
+
+    if args.rescue:
+        if not is_admin():
+            print("设备层恢复需要管理员，提权继续…")
+            if _relaunch_elevated("--rescue" + (" --yes" if args.yes else "")):
+                print("已在提权的新窗口继续，本窗口退出；完整输出见软件旁 logs/ 目录"
+                      f"（{os.path.dirname(eco_log_path())}）。")
+                return FW_EXIT_OK
+            print("提权被取消，退出。")
+            return FW_EXIT_ADMIN
+        return _run_logged("rescue", lambda: cmd_gpu_rescue(auto_yes=args.yes))
 
     if args.hybrid:
         log_path = eco_log_path("hybrid")
